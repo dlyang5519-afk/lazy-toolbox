@@ -1,0 +1,12 @@
+{
+  "appId": "cn.lazytoolbox.app",
+  "appName": "懒人工具箱",
+  "webDir": "www",
+  "android": {
+    "allowMixedContent": true
+  },
+  "server": {
+    "androidScheme": "https",
+    "cleartext": true
+  }
+}

@@ -1,0 +1,39 @@
+# Dependencies
+node_modules/
+android-app/node_modules/
+
+# Build outputs
+dist/
+android-app/www/
+android-app/android/app/src/main/assets/public/
+android-app/android/build/
+android-app/android/app/build/
+android-app/android/.gradle/
+android-app/android/capacitor-cordova-android-plugins/build/
+downloads/
+
+# Binaries & archives
+*.apk
+*.aab
+*.exe
+*.zip
+*.7z
+
+# Local user data & secrets (NEVER commit)
+data/
+*.jks
+*.keystore
+signing.json
+local.properties
+.env
+.env.*
+*.log
+*.bak
+*.tmp
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.bat

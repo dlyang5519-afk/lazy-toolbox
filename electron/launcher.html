@@ -1,0 +1,852 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>快速启动</title>
+    <style>
+      :root {
+        --bg: rgba(250, 251, 253, 0.94);
+        --surface: #ffffff;
+        --subtle: rgba(15, 23, 42, 0.05);
+        --hover: rgba(15, 23, 42, 0.06);
+        --selected: rgba(0, 103, 192, 0.12);
+        --selected-border: rgba(0, 103, 192, 0.4);
+        --border: rgba(15, 23, 42, 0.11);
+        --hairline: rgba(15, 23, 42, 0.07);
+        --text: #111827;
+        --text-2: #4b5563;
+        --muted: #6b7280;
+        --accent: #0067c0;
+        --accent-soft: rgba(0, 103, 192, 0.11);
+        --success: #0f7b0f;
+        --success-soft: rgba(15, 123, 15, 0.12);
+        --warn: #b45309;
+        --warn-soft: rgba(180, 83, 9, 0.12);
+        --danger: #c42b1c;
+        --shadow: 0 22px 54px rgba(15, 23, 42, 0.24), 0 4px 12px rgba(15, 23, 42, 0.09);
+      }
+
+      [data-theme='dark'] {
+        --bg: rgba(29, 31, 36, 0.95);
+        --surface: #25282e;
+        --subtle: rgba(255, 255, 255, 0.065);
+        --hover: rgba(255, 255, 255, 0.07);
+        --selected: rgba(96, 205, 255, 0.16);
+        --selected-border: rgba(96, 205, 255, 0.48);
+        --border: rgba(255, 255, 255, 0.12);
+        --hairline: rgba(255, 255, 255, 0.08);
+        --text: #f3f4f6;
+        --text-2: #d1d5db;
+        --muted: #9ca3af;
+        --accent: #60cdff;
+        --accent-soft: rgba(96, 205, 255, 0.15);
+        --success: #6ccb5f;
+        --success-soft: rgba(108, 203, 95, 0.14);
+        --warn: #fbbf24;
+        --warn-soft: rgba(251, 191, 36, 0.14);
+        --danger: #ff7a70;
+        --shadow: 0 24px 60px rgba(0, 0, 0, 0.56), 0 4px 14px rgba(0, 0, 0, 0.34);
+      }
+
+      * { box-sizing: border-box; margin: 0; padding: 0; }
+      html, body {
+        width: 100%; height: 100%; background: transparent;
+        font-family: 'Segoe UI Variable Text', 'Microsoft YaHei UI', system-ui, sans-serif;
+        color: var(--text); overflow: hidden; user-select: none;
+        -webkit-font-smoothing: antialiased;
+      }
+      .stage { width: 100%; height: 100%; padding: 14px 18px 22px; }
+      .panel {
+        width: 100%; height: 100%; background: var(--bg);
+        border: 1px solid var(--border); border-radius: 14px; box-shadow: var(--shadow);
+        backdrop-filter: blur(22px) saturate(1.25); display: flex; flex-direction: column; overflow: hidden;
+      }
+      .header {
+        display: flex; align-items: center; gap: 10px;
+        padding: 11px 14px; border-bottom: 1px solid var(--hairline); flex-shrink: 0;
+      }
+      .search-icon { color: var(--muted); display: flex; flex-shrink: 0; }
+      .search-input {
+        flex: 1; border: none; outline: none; background: transparent;
+        font-size: 14.5px; color: var(--text); font-family: inherit; min-width: 0;
+      }
+      .search-input::placeholder { color: var(--muted); }
+      .seg {
+        display: inline-flex; align-items: center; gap: 2px; padding: 3px;
+        background: var(--subtle); border-radius: 9px; flex-shrink: 0;
+      }
+      .seg-btn {
+        border: none; background: transparent; color: var(--text-2);
+        font-size: 12px; font-weight: 500; padding: 5px 9px; border-radius: 6.5px;
+        cursor: pointer; font-family: inherit; display: inline-flex; align-items: center; gap: 4px;
+      }
+      .seg-btn.active {
+        background: var(--surface); color: var(--text);
+        box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
+      }
+      .badge {
+        font-size: 10px; padding: 1px 5px; border-radius: 99px;
+        background: var(--accent-soft); color: var(--accent); font-weight: 600;
+      }
+      .filters {
+        display: flex; align-items: center; gap: 6px; padding: 7px 14px;
+        border-bottom: 1px solid var(--hairline); flex-shrink: 0;
+      }
+      .filters.hidden { display: none; }
+      .pill {
+        border: 1px solid var(--hairline); background: transparent; color: var(--text-2);
+        font-size: 11.5px; padding: 3px 10px; border-radius: 99px; cursor: pointer; font-family: inherit;
+      }
+      .pill.active {
+        background: var(--accent-soft); border-color: var(--selected-border);
+        color: var(--accent); font-weight: 600;
+      }
+      .body { flex: 1; overflow-y: auto; padding: 8px 10px 10px; }
+      .body::-webkit-scrollbar { width: 6px; }
+      .body::-webkit-scrollbar-thumb { background: var(--border); border-radius: 99px; }
+      .section-label {
+        font-size: 11px; font-weight: 600; color: var(--muted);
+        padding: 7px 8px 4px; letter-spacing: 0.02em;
+      }
+      .action-card {
+        display: flex; align-items: center; justify-content: space-between;
+        padding: 11px 14px; margin: 2px 2px 6px; border-radius: 10px;
+        border: 1px solid var(--selected-border); background: var(--accent-soft); cursor: pointer;
+      }
+      .action-card.success { border-color: rgba(15,123,15,0.35); background: var(--success-soft); }
+      .action-card.warn { border-color: rgba(180,83,9,0.35); background: var(--warn-soft); }
+      .action-val { font-size: 17px; font-weight: 700; color: var(--text); font-variant-numeric: tabular-nums; }
+      .action-hint { font-size: 11.5px; color: var(--accent); font-weight: 500; }
+      .chips { display: flex; flex-wrap: wrap; gap: 6px; padding: 2px 4px 6px; }
+      .chip {
+        display: inline-flex; align-items: center; gap: 5px; padding: 6px 11px;
+        border-radius: 8px; background: var(--subtle); border: 1px solid transparent;
+        font-size: 12.5px; font-weight: 500; color: var(--text); cursor: pointer;
+      }
+      .chip:hover { background: var(--hover); }
+      .chip.selected { background: var(--selected); border-color: var(--selected-border); color: var(--accent); }
+      .row {
+        display: flex; align-items: center; gap: 10px; padding: 7px 10px;
+        border-radius: 9px; border: 1px solid transparent; cursor: pointer; margin-bottom: 2px;
+      }
+      .row:hover { background: var(--hover); }
+      .row.selected { background: var(--selected); border-color: var(--selected-border); }
+      .row.multi-picked { background: rgba(0, 103, 192, 0.08); border-color: rgba(0, 103, 192, 0.25); }
+      .app-icon {
+        width: 26px; height: 26px; border-radius: 6px; object-fit: contain; flex-shrink: 0;
+        background: var(--subtle); display: flex; align-items: center; justify-content: center;
+        font-size: 11.5px; font-weight: 600; color: var(--accent);
+      }
+      .pick-badge {
+        width: 20px; height: 20px; border-radius: 6px; border: 1px solid var(--border);
+        display: flex; align-items: center; justify-content: center; font-size: 11px; font-weight: 700;
+        flex-shrink: 0; color: var(--muted); background: var(--surface);
+      }
+      .pick-badge.on {
+        background: var(--accent); border-color: var(--accent); color: #fff;
+      }
+      .clip-thumb {
+        width: 44px; height: 34px; border-radius: 6px; object-fit: cover;
+        flex-shrink: 0; border: 1px solid var(--hairline); background: var(--subtle);
+      }
+      .clip-kind-icon {
+        width: 28px; height: 28px; border-radius: 7px; flex-shrink: 0;
+        background: var(--subtle); color: var(--accent); display: flex;
+        align-items: center; justify-content: center; font-size: 11px; font-weight: 700;
+      }
+      .row-main { flex: 1; min-width: 0; }
+      .row-title { font-size: 13.5px; font-weight: 500; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .clip-preview {
+        font-size: 13px; line-height: 1.38; color: var(--text);
+        display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+        overflow: hidden; word-break: break-word;
+      }
+      .row-meta { font-size: 11px; color: var(--muted); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .tag {
+        font-size: 10.5px; padding: 2px 6px; border-radius: 5px;
+        background: var(--subtle); color: var(--muted); flex-shrink: 0;
+      }
+      .tag.win { color: var(--success); background: var(--success-soft); }
+      .tag.desktop { color: var(--accent); background: var(--accent-soft); }
+      .tag.pinned { color: var(--warn); background: var(--warn-soft); }
+      .row-actions { display: none; align-items: center; gap: 4px; flex-shrink: 0; }
+      .row:hover .row-actions, .row.selected .row-actions { display: flex; }
+      .act-btn {
+        border: 1px solid var(--hairline); background: var(--surface); color: var(--text-2);
+        font-size: 11px; padding: 3px 7px; border-radius: 6px; cursor: pointer; font-family: inherit;
+      }
+      .act-btn:hover { border-color: var(--selected-border); color: var(--accent); }
+      .act-btn.danger:hover { border-color: var(--danger); color: var(--danger); }
+      .empty { padding: 48px 16px; text-align: center; color: var(--muted); font-size: 13px; }
+      .merge-bar {
+        display: flex; align-items: center; justify-content: space-between;
+        padding: 7px 14px; background: var(--accent-soft); border-top: 1px solid var(--selected-border);
+        font-size: 12px; color: var(--accent); flex-shrink: 0;
+      }
+      .merge-bar.hidden { display: none; }
+      .toast-inline {
+        padding: 8px 14px; font-size: 12.5px; font-weight: 600;
+        background: var(--success-soft); color: var(--success); text-align: center; flex-shrink: 0;
+      }
+      .toast-inline.hidden { display: none; }
+      .footer {
+        display: flex; align-items: center; justify-content: space-between; gap: 8px;
+        padding: 7px 14px; border-top: 1px solid var(--hairline);
+        font-size: 11px; color: var(--muted); flex-shrink: 0;
+      }
+      .hints { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
+      kbd {
+        font-family: inherit; font-size: 10px; padding: 1px 5px; border-radius: 4px;
+        background: var(--subtle); border: 1px solid var(--hairline); color: var(--text-2);
+      }
+      .refresh-btn {
+        border: none; background: transparent; color: var(--muted); font-size: 11px;
+        cursor: pointer; padding: 2px 6px; border-radius: 5px; font-family: inherit;
+      }
+      .refresh-btn:hover { background: var(--subtle); color: var(--accent); }
+    </style>
+  </head>
+  <body>
+    <div class="stage">
+      <div class="panel">
+        <div class="header">
+          <span class="search-icon" aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+            </svg>
+          </span>
+          <input id="query" class="search-input" type="text" autocomplete="off" spellcheck="false" placeholder="拼音搜软件/窗口、算式、20m 关火、喝水、常亮…" />
+          <div class="seg" role="tablist">
+            <button id="tab-launch" class="seg-btn active" type="button" role="tab">快启</button>
+            <button id="tab-clipboard" class="seg-btn" type="button" role="tab">
+              剪贴板 <span id="clip-count" class="badge">0</span>
+            </button>
+            <button id="tab-files" class="seg-btn" type="button" role="tab">最近文件</button>
+          </div>
+        </div>
+
+        <div id="clip-filters" class="filters hidden">
+          <button class="pill active" data-filter="all" type="button">全部</button>
+          <button class="pill" data-filter="text" type="button">文本</button>
+          <button class="pill" data-filter="image" type="button">图片</button>
+          <button class="pill" data-filter="pinned" type="button">置顶</button>
+          <span style="margin-left:auto;font-size:11px;color:var(--muted);">点左侧序号多选合并 · 图片可直拖</span>
+        </div>
+
+        <div id="inline-toast" class="toast-inline hidden"></div>
+        <div id="body" class="body"></div>
+
+        <div id="merge-bar" class="merge-bar hidden">
+          <span id="merge-label">已选 0 条文本</span>
+          <div style="display:flex;gap:6px;">
+            <button id="merge-clear" class="act-btn" type="button">清空</button>
+            <button id="merge-copy" class="act-btn" style="border-color:var(--selected-border);color:var(--accent);font-weight:600;" type="button">合并复制 (Enter)</button>
+          </div>
+        </div>
+
+        <div class="footer">
+          <div id="footer-hints" class="hints"></div>
+          <button id="refresh-btn" class="refresh-btn" type="button">刷新应用</button>
+        </div>
+      </div>
+    </div>
+
+    <script>
+      const MODULES = [
+        { id: 'reminders', name: '提醒中心', py: 'tixingzhongxin', ini: 'txzx' },
+        { id: 'clipboard', name: '剪贴板中转', py: 'jiantiebanzhongzhuan', ini: 'jtbzz' },
+        { id: 'compress', name: '图片工坊', py: 'tupiangongfang yatu jpg', ini: 'tpgf' },
+        { id: 'media', name: '音视频工坊', py: 'yinshipingongfang tiyinpin gif biaoqingbao', ini: 'yspgf' },
+        { id: 'software', name: '开源软件库', py: 'kaiyuanruanjianku', ini: 'kyrjk' },
+      ];
+
+      let state = {
+        tab: 'launch',
+        query: '',
+        clipFilter: 'all',
+        apps: [],
+        windows: [],
+        recentFiles: [],
+        clips: [],
+        selectedIds: [],
+        keepAwake: false,
+        selectedIndex: 0,
+        items: [],
+      };
+
+      const elQuery = document.getElementById('query');
+      const elBody = document.getElementById('body');
+      const elTabLaunch = document.getElementById('tab-launch');
+      const elTabClip = document.getElementById('tab-clipboard');
+      const elTabFiles = document.getElementById('tab-files');
+      const elClipCount = document.getElementById('clip-count');
+      const elClipFilters = document.getElementById('clip-filters');
+      const elRefresh = document.getElementById('refresh-btn');
+      const elMergeBar = document.getElementById('merge-bar');
+      const elMergeLabel = document.getElementById('merge-label');
+      const elMergeClear = document.getElementById('merge-clear');
+      const elMergeCopy = document.getElementById('merge-copy');
+      const elInlineToast = document.getElementById('inline-toast');
+      const elFooterHints = document.getElementById('footer-hints');
+
+      let toastTimer = null;
+      function flashInline(msg, autoHide = false) {
+        elInlineToast.textContent = msg;
+        elInlineToast.classList.remove('hidden');
+        if (toastTimer) clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => {
+          elInlineToast.classList.add('hidden');
+          if (autoHide) window.launcherApi.hide();
+        }, autoHide ? 550 : 1800);
+      }
+
+      function matchPinyin(q, name, pyFull, pyIni) {
+        if (!q) return true;
+        return (
+          (name && name.toLowerCase().includes(q)) ||
+          (pyFull && pyFull.includes(q)) ||
+          (pyIni && pyIni.includes(q))
+        );
+      }
+
+      function evalMath(raw) {
+        if (!raw) return null;
+        let expr = raw.replace(/[×xX]/g, '*').replace(/÷/g, '/').replace(/（/g, '(').replace(/）/g, ')').replace(/\s+/g, '').replace(/=$/, '');
+        if (!expr || !/[+\-*/%^]/.test(expr) || !/^[0-9+\-*/%^().]+$/.test(expr)) return null;
+        let pos = 0;
+        const peek = () => expr[pos];
+        const parseExpr = () => {
+          let left = parseTerm();
+          while (peek() === '+' || peek() === '-') { const op = expr[pos++]; left = op === '+' ? left + parseTerm() : left - parseTerm(); }
+          return left;
+        };
+        const parseTerm = () => {
+          let left = parsePower();
+          while (peek() === '*' || peek() === '/' || peek() === '%') {
+            const op = expr[pos++]; const right = parsePower();
+            if (op === '*') left *= right;
+            else if (op === '/') left = right === 0 ? NaN : left / right;
+            else left = right === 0 ? NaN : left % right;
+          }
+          return left;
+        };
+        const parsePower = () => {
+          let base = parseUnary();
+          if (peek() === '^') { pos++; base = Math.pow(base, parsePower()); }
+          return base;
+        };
+        const parseUnary = () => {
+          if (peek() === '+') { pos++; return parseUnary(); }
+          if (peek() === '-') { pos++; return -parseUnary(); }
+          return parsePrimary();
+        };
+        const parsePrimary = () => {
+          if (peek() === '(') { pos++; const val = parseExpr(); if (peek() !== ')') return NaN; pos++; return val; }
+          const start = pos; let seenDot = false;
+          while (pos < expr.length) {
+            const ch = expr[pos];
+            if (ch >= '0' && ch <= '9') pos++;
+            else if (ch === '.' && !seenDot) { seenDot = true; pos++; }
+            else break;
+          }
+          return pos === start ? NaN : parseFloat(expr.slice(start, pos));
+        };
+        const res = parseExpr();
+        if (pos !== expr.length || !Number.isFinite(res)) return null;
+        return Number(res.toPrecision(12)).toString();
+      }
+
+      function parseQuickReminder(raw) {
+        const s = raw.trim();
+        if (!s) return null;
+        const now = new Date();
+        let target = null;
+        let title = '';
+
+        let m = s.match(/^(\d{1,3})\s*(m|min|分钟|分)后?\s+(.+)$/i);
+        if (m) {
+          target = new Date(now.getTime() + Number(m[1]) * 60_000);
+          title = m[3].trim();
+        } else if ((m = s.match(/^(\d+(?:\.\d+)?)\s*(h|hr|小时)后?\s+(.+)$/i))) {
+          target = new Date(now.getTime() + Number(m[1]) * 3600_000);
+          title = m[3].trim();
+        } else if ((m = s.match(/^(\d{1,2})[:：](\d{2})\s+(.+)$/))) {
+          const hh = Number(m[1]); const mm = Number(m[2]);
+          if (hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59) {
+            target = new Date(now.getFullYear(), now.getMonth(), now.getDate(), hh, mm, 0, 0);
+            if (target.getTime() <= now.getTime() - 30_000) target.setDate(target.getDate() + 1);
+            title = m[3].trim();
+          }
+        }
+        if (!target || !title) return null;
+        const pad = (n) => String(n).padStart(2, '0');
+        const targetDate = `${target.getFullYear()}-${pad(target.getMonth() + 1)}-${pad(target.getDate())}`;
+        const time = `${pad(target.getHours())}:${pad(target.getMinutes())}`;
+        const isTomorrow = target.getDate() !== now.getDate();
+        return { title, targetDate, time, label: `${isTomorrow ? '明天 ' : ''}${time} ${title}` };
+      }
+
+      function formatRelative(ts) {
+        if (!ts) return '';
+        const diff = Math.max(0, Date.now() - ts);
+        const sec = Math.floor(diff / 1000);
+        if (sec < 60) return '刚刚';
+        const min = Math.floor(sec / 60);
+        if (min < 60) return min + ' 分钟前';
+        const hr = Math.floor(min / 60);
+        if (hr < 24) return hr + ' 小时前';
+        return Math.floor(hr / 24) + ' 天前';
+      }
+
+      function formatBytes(n) {
+        if (!n || n <= 0) return '0 B';
+        if (n < 1024) return n + ' B';
+        if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+        return (n / (1024 * 1024)).toFixed(1) + ' MB';
+      }
+
+      function esc(str) {
+        return String(str ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+      }
+
+      function updateFooter() {
+        if (state.tab === 'files') {
+          elFooterHints.innerHTML = '<span><kbd>Enter</kbd> 打开</span><span><kbd>Ctrl+Enter</kbd> 定位文件夹</span><span>按住可拖进微信/浏览器</span><span><kbd>Esc</kbd> 关闭</span>';
+        } else if (state.tab === 'clipboard') {
+          elFooterHints.innerHTML = '<span><kbd>Enter</kbd> 复制</span><span><kbd>Shift+Enter</kbd> 洗白</span><span><kbd>Tab</kbd> 切换</span><span><kbd>Esc</kbd> 关闭</span>';
+        } else {
+          elFooterHints.innerHTML = '<span><kbd>Enter</kbd> 切窗/启动</span><span>输入 <kbd>f </kbd> 搜最近文件</span><span><kbd>Tab</kbd> 切换</span><span><kbd>Esc</kbd> 关闭</span>';
+        }
+      }
+
+      function setTab(tab) {
+        state.tab = ['clipboard', 'files'].includes(tab) ? tab : 'launch';
+        state.selectedIndex = 0;
+        elTabLaunch.classList.toggle('active', state.tab === 'launch');
+        elTabClip.classList.toggle('active', state.tab === 'clipboard');
+        elTabFiles.classList.toggle('active', state.tab === 'files');
+        elClipFilters.classList.toggle('hidden', state.tab !== 'clipboard');
+        elRefresh.style.display = state.tab === 'launch' ? 'inline-block' : 'none';
+        elQuery.placeholder =
+          state.tab === 'launch'
+            ? '拼音搜软件/窗口、算式、20m 关火、喝水、常亮…'
+            : state.tab === 'clipboard'
+              ? '搜索剪贴板历史（300 条）…'
+              : '搜索桌面/下载/最近打开的文件…';
+        updateFooter();
+        render();
+        elQuery.focus();
+      }
+
+      function buildItems() {
+        const rawQ = state.query.trim();
+        const q = rawQ.toLowerCase();
+        const items = [];
+
+        if (state.tab === 'launch') {
+          if (q.startsWith('f ')) {
+            const fq = q.slice(2).trim();
+            for (const f of state.recentFiles.filter((x) => matchPinyin(fq, x.name, x.pinyinFull, x.pinyinInitials)).slice(0, 25)) {
+              items.push({ kind: 'file', file: f });
+            }
+            return items;
+          }
+
+          const calcVal = evalMath(rawQ);
+          if (calcVal !== null) items.push({ kind: 'calc', value: calcVal });
+
+          const rem = parseQuickReminder(rawQ);
+          if (rem) items.push({ kind: 'quickReminder', rem });
+
+          if (q === '喝水' || q === 'hs' || q === 'heshui' || q === 'water') {
+            items.push({ kind: 'cmdWater' });
+          }
+          if (q === '常亮' || q === 'cl' || q === 'changliang' || q === '防息屏' || q === 'fxp' || q === 'awake') {
+            items.push({ kind: 'cmdAwake' });
+          }
+          if (q === '贴图' || q === 'tt' || q === 'tietu' || q === 'paste') {
+            items.push({ kind: 'cmdPasteFile' });
+          }
+          if (q === '贴屏' || q === 'tp' || q === 'tieping' || q === 'pin') {
+            items.push({ kind: 'cmdPinImage' });
+          }
+          if (q === '救援' || q === 'jy' || q === 'jiuyuan' || q === 'rescue') {
+            items.push({ kind: 'cmdRescue' });
+          }
+
+          const wins = q
+            ? state.windows.filter((w) => matchPinyin(q, `${w.title} ${w.exeName}`, w.pinyinFull, w.pinyinInitials)).slice(0, 12)
+            : state.windows.slice(0, 8);
+          for (const win of wins) items.push({ kind: 'window', win });
+
+          const matchedMods = q
+            ? MODULES.filter((m) => matchPinyin(q, m.name, m.py, m.ini) || m.id.includes(q))
+            : MODULES;
+          for (const m of matchedMods) items.push({ kind: 'module', module: m });
+
+          let apps = state.apps;
+          if (q) {
+            apps = apps
+              .filter((a) => matchPinyin(q, a.name, a.pinyinFull, a.pinyinInitials))
+              .sort((a, b) => {
+                const aS = a.name.toLowerCase().startsWith(q) || (a.pinyinInitials || '').startsWith(q) ? 1 : 0;
+                const bS = b.name.toLowerCase().startsWith(q) || (b.pinyinInitials || '').startsWith(q) ? 1 : 0;
+                if (bS !== aS) return bS - aS;
+                return (b.usage || 0) - (a.usage || 0);
+              })
+              .slice(0, 35);
+          } else {
+            apps = apps.slice(0, 45);
+          }
+          for (const app of apps) items.push({ kind: 'app', app });
+
+          if (q) {
+            for (const clip of state.clips.filter((c) => (c.text && c.text.toLowerCase().includes(q)) || (c.fileName && c.fileName.toLowerCase().includes(q))).slice(0, 5)) {
+              items.push({ kind: 'clip', clip });
+            }
+          }
+        } else if (state.tab === 'clipboard') {
+          let list = state.clips;
+          if (state.clipFilter === 'text') list = list.filter((c) => c.kind === 'text');
+          else if (state.clipFilter === 'image') list = list.filter((c) => c.kind === 'image');
+          else if (state.clipFilter === 'pinned') list = list.filter((c) => c.pinned);
+          if (q) {
+            list = list.filter((c) => (c.text && c.text.toLowerCase().includes(q)) || (c.fileName && c.fileName.toLowerCase().includes(q)));
+          }
+          const pinned = list.filter((c) => c.pinned);
+          const normal = list.filter((c) => !c.pinned);
+          for (const clip of pinned.concat(normal).slice(0, 300)) items.push({ kind: 'clip', clip });
+        } else {
+          for (const file of state.recentFiles.filter((x) => matchPinyin(q, x.name, x.pinyinFull, x.pinyinInitials)).slice(0, 30)) {
+            items.push({ kind: 'file', file });
+          }
+        }
+        return items;
+      }
+
+      function renderClipRow(clip, idx) {
+        const isSel = idx === state.selectedIndex;
+        const pickOrder = state.selectedIds.indexOf(clip.id);
+        const isPicked = pickOrder >= 0;
+        const draggable = (clip.kind === 'image' || clip.kind === 'file') && clip.storedName;
+        let thumbHtml = ''; let mainHtml = '';
+        if (clip.kind === 'image' && clip.storedName) {
+          thumbHtml = `<img class="clip-thumb" src="http://127.0.0.1:3838/uploads/${encodeURIComponent(clip.storedName)}" alt="" loading="lazy" />`;
+          mainHtml = `<div class="row-title">${esc(clip.fileName || '剪贴板图片')}</div><div class="row-meta">${formatBytes(clip.size)} · ${formatRelative(clip.createdAt)} · 可拖出</div>`;
+        } else if (clip.kind === 'file') {
+          thumbHtml = `<div class="clip-kind-icon">文件</div>`;
+          mainHtml = `<div class="row-title">${esc(clip.fileName || '文件')}</div><div class="row-meta">${formatBytes(clip.size)} · ${formatRelative(clip.createdAt)} · 可拖出</div>`;
+        } else {
+          thumbHtml = `<div class="clip-kind-icon">T</div>`;
+          mainHtml = `<div class="clip-preview">${esc(clip.text || '')}</div><div class="row-meta">${(clip.text || '').length} 字 · ${formatRelative(clip.createdAt)}</div>`;
+        }
+        const pickHtml = state.tab === 'clipboard' && clip.kind === 'text'
+          ? `<button type="button" class="pick-badge ${isPicked ? 'on' : ''}" data-act="pick" data-id="${esc(clip.id)}" title="多选合并">${isPicked ? pickOrder + 1 : ''}</button>`
+          : '';
+        return `<div class="row ${isSel ? 'selected' : ''} ${isPicked ? 'multi-picked' : ''}" data-idx="${idx}" ${draggable ? `draggable="true" data-drag-clip="${esc(clip.id)}"` : ''}>
+          ${pickHtml}${thumbHtml}<div class="row-main">${mainHtml}</div>
+          ${clip.pinned ? `<span class="tag pinned">置顶</span>` : ''}
+          <div class="row-actions">
+            ${clip.kind === 'image' ? `<button class="act-btn" data-act="pin-img" data-id="${esc(clip.id)}" type="button">贴屏</button>` : ''}
+            ${clip.kind === 'text' ? `<button class="act-btn" data-act="clean" data-id="${esc(clip.id)}" type="button">洗白</button>` : ''}
+            <button class="act-btn" data-act="pin" data-id="${esc(clip.id)}" data-pinned="${clip.pinned ? '1' : '0'}" type="button">${clip.pinned ? '取消' : '置顶'}</button>
+            <button class="act-btn danger" data-act="del" data-id="${esc(clip.id)}" type="button">删</button>
+          </div>
+        </div>`;
+      }
+
+      function renderFileRow(f, idx) {
+        const isSel = idx === state.selectedIndex;
+        const iconHtml = f.icon ? `<img class="app-icon" src="${f.icon}" alt="" />` : `<div class="app-icon">文</div>`;
+        return `<div class="row ${isSel ? 'selected' : ''}" data-idx="${idx}" draggable="true" data-drag-file="${esc(f.path)}">
+          ${iconHtml}
+          <div class="row-main">
+            <div class="row-title">${esc(f.name)}</div>
+            <div class="row-meta">${esc(f.dirName)} · ${formatBytes(f.size)} · ${formatRelative(f.mtimeMs)}</div>
+          </div>
+          <span class="tag">可拖出</span>
+        </div>`;
+      }
+
+      function render() {
+        elClipCount.textContent = String(state.clips.length);
+        state.items = buildItems();
+        if (state.selectedIndex >= state.items.length) state.selectedIndex = Math.max(0, state.items.length - 1);
+
+        const showMerge = state.tab === 'clipboard' && state.selectedIds.length > 0;
+        elMergeBar.classList.toggle('hidden', !showMerge);
+        if (showMerge) elMergeLabel.textContent = `已选 ${state.selectedIds.length} 条文本`;
+
+        if (state.items.length === 0) {
+          elBody.innerHTML = `<div class="empty">${state.tab === 'clipboard' ? '暂无匹配的剪贴板记录' : state.tab === 'files' ? '暂无最近文件' : '没找到匹配的内容'}</div>`;
+          return;
+        }
+
+        let html = '';
+        if (state.tab === 'launch') {
+          state.items.forEach((it, idx) => {
+            if (it.kind === 'calc') {
+              html += `<div class="action-card" data-idx="${idx}"><span class="action-val">= ${esc(it.value)}</span><span class="action-hint">回车复制</span></div>`;
+            } else if (it.kind === 'quickReminder') {
+              html += `<div class="action-card warn" data-idx="${idx}"><span class="action-val">⏰ ${esc(it.rem.label)}</span><span class="action-hint">回车设好提醒</span></div>`;
+            } else if (it.kind === 'cmdWater') {
+              html += `<div class="action-card success" data-idx="${idx}"><span class="action-val">喝水打卡 +1 杯</span><span class="action-hint">回车直接记</span></div>`;
+            } else if (it.kind === 'cmdAwake') {
+              html += `<div class="action-card" data-idx="${idx}"><span class="action-val">保持屏幕常亮（当前：${state.keepAwake ? '已开启' : '关闭'}）</span><span class="action-hint">回车切换</span></div>`;
+            } else if (it.kind === 'cmdPasteFile') {
+              html += `<div class="action-card" data-idx="${idx}"><span class="action-val">剪贴板贴图/文字存为文件</span><span class="action-hint">回车存入当前文件夹/桌面</span></div>`;
+            } else if (it.kind === 'cmdPinImage') {
+              html += `<div class="action-card" data-idx="${idx}"><span class="action-val">剪贴板图片悬浮贴屏</span><span class="action-hint">回车置顶显示</span></div>`;
+            } else if (it.kind === 'cmdRescue') {
+              html += `<div class="action-card warn" data-idx="${idx}"><span class="action-val">救援所有跑飞/屏幕外窗口</span><span class="action-hint">回车一键拉回</span></div>`;
+            }
+          });
+
+          const winEntries = state.items.map((it, idx) => ({ it, idx })).filter((x) => x.it.kind === 'window');
+          if (winEntries.length > 0) {
+            html += `<div class="section-label">正在运行的窗口</div>`;
+            for (const { it, idx } of winEntries) {
+              const w = it.win;
+              const iconHtml = w.icon ? `<img class="app-icon" src="${w.icon}" alt="" />` : `<div class="app-icon">窗</div>`;
+              html += `<div class="row ${idx === state.selectedIndex ? 'selected' : ''}" data-idx="${idx}">
+                ${iconHtml}<div class="row-main"><div class="row-title">${esc(w.title)}</div></div>
+                ${w.isTopmost ? '<span class="tag desktop">置顶</span>' : ''}
+                ${w.offscreen ? '<span class="tag pinned">屏幕外</span>' : ''}
+                <span class="tag win">${w.minimized ? '最小化' : '窗口'}</span>
+                <div class="row-actions">
+                  <button class="act-btn" data-act="win-top" data-hwnd="${esc(w.hwnd)}" type="button">${w.isTopmost ? '取消置顶' : '置顶'}</button>
+                  <button class="act-btn" data-act="win-rescue" data-hwnd="${esc(w.hwnd)}" type="button">拉回</button>
+                </div>
+              </div>`;
+            }
+          }
+
+          const modEntries = state.items.map((it, idx) => ({ it, idx })).filter((x) => x.it.kind === 'module');
+          if (modEntries.length > 0) {
+            html += `<div class="section-label">工具箱</div><div class="chips">`;
+            for (const { it, idx } of modEntries) {
+              html += `<button type="button" class="chip ${idx === state.selectedIndex ? 'selected' : ''}" data-idx="${idx}">${esc(it.module.name)}</button>`;
+            }
+            html += `</div>`;
+          }
+
+          const appEntries = state.items.map((it, idx) => ({ it, idx })).filter((x) => x.it.kind === 'app');
+          if (appEntries.length > 0) {
+            html += `<div class="section-label">桌面与软件</div>`;
+            for (const { it, idx } of appEntries) {
+              const a = it.app;
+              const iconHtml = a.icon ? `<img class="app-icon" src="${a.icon}" alt="" />` : `<div class="app-icon">${esc((a.name || '?')[0])}</div>`;
+              html += `<div class="row ${idx === state.selectedIndex ? 'selected' : ''}" data-idx="${idx}">
+                ${iconHtml}<div class="row-main"><div class="row-title">${esc(a.name)}</div></div>
+                <span class="tag ${a.source === 'desktop' ? 'desktop' : ''}">${a.source === 'desktop' ? '桌面' : '应用'}</span>
+              </div>`;
+            }
+          }
+
+          const fileEntries = state.items.map((it, idx) => ({ it, idx })).filter((x) => x.it.kind === 'file');
+          if (fileEntries.length > 0) {
+            html += `<div class="section-label">最近文件</div>`;
+            for (const { it, idx } of fileEntries) html += renderFileRow(it.file, idx);
+          }
+
+          const clipEntries = state.items.map((it, idx) => ({ it, idx })).filter((x) => x.it.kind === 'clip');
+          if (clipEntries.length > 0) {
+            html += `<div class="section-label">剪贴板匹配</div>`;
+            for (const { it, idx } of clipEntries) html += renderClipRow(it.clip, idx);
+          }
+        } else if (state.tab === 'clipboard') {
+          state.items.forEach((it, idx) => { html += renderClipRow(it.clip, idx); });
+        } else {
+          state.items.forEach((it, idx) => { html += renderFileRow(it.file, idx); });
+        }
+
+        elBody.innerHTML = html;
+        const activeEl = elBody.querySelector('.selected');
+        if (activeEl) activeEl.scrollIntoView({ block: 'nearest' });
+      }
+
+      async function executeItem(idx, { clean = false, ctrl = false } = {}) {
+        if (state.tab === 'clipboard' && state.selectedIds.length > 0) {
+          await window.launcherApi.copyMergedClips(state.selectedIds, clean);
+          state.selectedIds = [];
+          return;
+        }
+        const it = state.items[idx];
+        if (!it) return;
+        if (it.kind === 'calc') {
+          await window.launcherApi.copyText(it.value);
+          window.launcherApi.hide();
+        } else if (it.kind === 'quickReminder') {
+          const res = await window.launcherApi.createQuickReminder(it.rem);
+          if (res?.ok) flashInline(`已设好提醒：${it.rem.label}`, true);
+        } else if (it.kind === 'cmdWater') {
+          const res = await window.launcherApi.quickLogWater();
+          flashInline(`已记 +1 杯（今日 ${res?.count ?? 1} 杯）`, true);
+        } else if (it.kind === 'cmdAwake') {
+          const res = await window.launcherApi.toggleKeepAwake();
+          state.keepAwake = Boolean(res?.keepAwake);
+          flashInline(state.keepAwake ? '已开启防息屏常亮' : '已恢复自动息屏', true);
+        } else if (it.kind === 'cmdPasteFile') {
+          await window.launcherApi.pasteToFile();
+        } else if (it.kind === 'cmdPinImage') {
+          await window.launcherApi.pinClipImage('');
+        } else if (it.kind === 'cmdRescue') {
+          const res = await window.launcherApi.rescueAll();
+          flashInline(res?.count > 0 ? `已拉回 ${res.count} 个跑飞窗口` : '所有窗口都在可见范围', true);
+        } else if (it.kind === 'window') {
+          await window.launcherApi.focusWindow(it.win.hwnd);
+        } else if (it.kind === 'module') {
+          await window.launcherApi.openModule(it.module.id);
+        } else if (it.kind === 'app') {
+          await window.launcherApi.launchApp(it.app.path);
+        } else if (it.kind === 'file') {
+          await window.launcherApi.openRecentFile(it.file.path, ctrl);
+        } else if (it.kind === 'clip') {
+          await window.launcherApi.copyClip(it.clip.id, clean);
+        }
+      }
+
+      elQuery.addEventListener('input', () => { state.query = elQuery.value; state.selectedIndex = 0; render(); });
+      elTabLaunch.addEventListener('click', () => setTab('launch'));
+      elTabClip.addEventListener('click', () => setTab('clipboard'));
+      elTabFiles.addEventListener('click', () => setTab('files'));
+
+      elMergeClear.addEventListener('click', () => { state.selectedIds = []; render(); elQuery.focus(); });
+      elMergeCopy.addEventListener('click', async () => {
+        if (state.selectedIds.length === 0) return;
+        await window.launcherApi.copyMergedClips(state.selectedIds, false);
+        state.selectedIds = [];
+      });
+
+      elClipFilters.addEventListener('click', (e) => {
+        const btn = e.target.closest('.pill');
+        if (!btn) return;
+        state.clipFilter = btn.dataset.filter;
+        state.selectedIndex = 0;
+        for (const p of elClipFilters.querySelectorAll('.pill')) p.classList.toggle('active', p === btn);
+        render(); elQuery.focus();
+      });
+
+      elBody.addEventListener('dragstart', (e) => {
+        const fileEl = e.target.closest('[data-drag-file]');
+        if (fileEl) {
+          e.preventDefault();
+          window.launcherApi.startFileDrag(fileEl.dataset.dragFile);
+          return;
+        }
+        const clipEl = e.target.closest('[data-drag-clip]');
+        if (clipEl) {
+          e.preventDefault();
+          window.launcherApi.startClipDrag(clipEl.dataset.dragClip);
+        }
+      });
+
+      elBody.addEventListener('click', async (e) => {
+        const actBtn = e.target.closest('[data-act]');
+        if (actBtn) {
+          e.stopPropagation();
+          const id = actBtn.dataset.id; const act = actBtn.dataset.act;
+          if (act === 'pick') {
+            const pos = state.selectedIds.indexOf(id);
+            if (pos >= 0) state.selectedIds.splice(pos, 1);
+            else state.selectedIds.push(id);
+            render();
+            elQuery.focus();
+          } else if (act === 'pin-img') {
+            await window.launcherApi.pinClipImage(id);
+          } else if (act === 'win-top') {
+            const hwnd = actBtn.dataset.hwnd;
+            const res = await window.launcherApi.toggleTopmost(hwnd);
+            if (res?.ok) {
+              state.windows = state.windows.map((w) => (w.hwnd === hwnd ? { ...w, isTopmost: res.topmost } : w));
+              render();
+              flashInline(res.topmost ? '已置顶窗口' : '已取消置顶');
+            }
+          } else if (act === 'win-rescue') {
+            await window.launcherApi.rescueWindow(actBtn.dataset.hwnd);
+          } else if (act === 'clean') {
+            await window.launcherApi.copyClip(id, true);
+          } else if (act === 'pin') {
+            const updated = await window.launcherApi.togglePinClip(id, actBtn.dataset.pinned !== '1');
+            if (Array.isArray(updated)) state.clips = updated;
+            render();
+          } else if (act === 'del') {
+            state.selectedIds = state.selectedIds.filter((x) => x !== id);
+            const updated = await window.launcherApi.deleteClip(id);
+            if (Array.isArray(updated)) state.clips = updated;
+            render();
+          }
+          return;
+        }
+        const row = e.target.closest('[data-idx]');
+        if (!row) return;
+        const idx = Number(row.dataset.idx);
+        state.selectedIndex = idx;
+        await executeItem(idx, { clean: e.shiftKey, ctrl: e.ctrlKey || e.metaKey });
+      });
+
+      elRefresh.addEventListener('click', async () => {
+        elRefresh.textContent = '扫描中…';
+        try {
+          const apps = await window.launcherApi.refreshApps();
+          if (Array.isArray(apps)) state.apps = apps;
+          render();
+        } finally {
+          elRefresh.textContent = '刷新应用';
+        }
+      });
+
+      window.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          if (state.selectedIds.length > 0) { state.selectedIds = []; render(); }
+          else window.launcherApi.hide();
+        } else if (e.key === 'Tab') {
+          e.preventDefault();
+          const order = ['launch', 'clipboard', 'files'];
+          const next = order[(order.indexOf(state.tab) + (e.shiftKey ? 2 : 1)) % order.length];
+          setTab(next);
+        } else if (e.key === ' ' && state.tab === 'clipboard' && state.query.trim() === '') {
+          const it = state.items[state.selectedIndex];
+          if (it?.kind === 'clip' && it.clip.kind === 'text') {
+            e.preventDefault();
+            const pos = state.selectedIds.indexOf(it.clip.id);
+            if (pos >= 0) state.selectedIds.splice(pos, 1);
+            else state.selectedIds.push(it.clip.id);
+            render();
+          }
+        } else if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          if (state.items.length > 0) { state.selectedIndex = (state.selectedIndex + 1) % state.items.length; render(); }
+        } else if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          if (state.items.length > 0) { state.selectedIndex = (state.selectedIndex - 1 + state.items.length) % state.items.length; render(); }
+        } else if (e.key === 'Enter') {
+          e.preventDefault();
+          executeItem(state.selectedIndex, { clean: e.shiftKey, ctrl: e.ctrlKey || e.metaKey });
+        }
+      });
+
+      window.launcherApi.onOpen((payload) => {
+        document.documentElement.setAttribute('data-theme', payload.isDark ? 'dark' : 'light');
+        if (Array.isArray(payload.apps)) state.apps = payload.apps;
+        if (Array.isArray(payload.clips)) state.clips = payload.clips;
+        state.keepAwake = Boolean(payload.keepAwake);
+        state.selectedIds = [];
+        state.query = '';
+        elQuery.value = '';
+        setTab(payload.tab);
+        requestAnimationFrame(() => elQuery.focus());
+      });
+
+      window.launcherApi.onDataUpdate((payload) => {
+        if (Array.isArray(payload.apps)) state.apps = payload.apps;
+        if (Array.isArray(payload.windows)) state.windows = payload.windows;
+        if (Array.isArray(payload.recentFiles)) state.recentFiles = payload.recentFiles;
+        if (Array.isArray(payload.clips)) state.clips = payload.clips;
+        render();
+      });
+    </script>
+  </body>
+</html>

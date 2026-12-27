@@ -1,0 +1,471 @@
+const path = require('node:path');
+const fs = require('node:fs');
+const crypto = require('node:crypto');
+const { pathToFileURL } = require('node:url');
+const {
+  app,
+  BrowserWindow,
+  Menu,
+  Notification,
+  Tray,
+  clipboard,
+  globalShortcut,
+  ipcMain,
+  nativeImage,
+  nativeTheme,
+  powerSaveBlocker,
+  screen,
+  shell,
+} = require('electron');
+
+const { createAppIndexer } = require('./apps.cjs');
+const { createAutoStartManager } = require('./modules/autostart.cjs');
+const { createClipboardSync } = require('./modules/clipboard-sync.cjs');
+const { createPopupManager } = require('./modules/popup.cjs');
+const { createWindowManager } = require('./modules/windows.cjs');
+const { createRecentFilesManager } = require('./modules/recent-files.cjs');
+const { createLauncherManager } = require('./modules/launcher.cjs');
+const { createTrayManager } = require('./modules/tray.cjs');
+const { createDockManager } = require('./modules/dock.cjs');
+const { createHotkeyManager } = require('./modules/hotkeys.cjs');
+const { createPasteToFileManager } = require('./modules/paste-to-file.cjs');
+const { createPinImageManager } = require('./modules/pin-image.cjs');
+
+const PORT = Number(process.env.PORT) || 3838;
+const APP_URL = `http://127.0.0.1:${PORT}`;
+
+let mainWindow = null;
+let serverHandle = null;
+let isQuitting = false;
+let trayManager = null;
+
+app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
+
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) {
+  app.quit();
+}
+
+function getPortableDataDir() {
+  if (app.isPackaged) {
+    return path.join(path.dirname(process.execPath), 'data');
+  }
+  return path.join(__dirname, '..', 'data');
+}
+
+function getIconPath() {
+  const candidates = [
+    path.join(__dirname, '..', 'assets', 'icon.ico'),
+    path.join(path.dirname(process.execPath), '懒人工具箱.ico'),
+    path.join(__dirname, '..', 'assets', 'icon.png'),
+  ];
+  for (const p of candidates) {
+    if (fs.existsSync(p)) return p;
+  }
+  return undefined;
+}
+
+function showMainWindow() {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createWindow();
+    return;
+  }
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+}
+
+function showSimpleNotification(title, body, onClick) {
+  try {
+    if (!Notification.isSupported()) return;
+    const n = new Notification({
+      title: title || '懒人工具箱',
+      body: body || '',
+      icon: getIconPath(),
+      silent: false,
+    });
+    n.on('click', () => {
+      if (typeof onClick === 'function') onClick();
+      else showMainWindow();
+    });
+    n.show();
+  } catch (err) {
+    console.warn('[electron] notification failed:', err.message);
+  }
+}
+
+function createWindow() {
+  const isDark = nativeTheme.shouldUseDarkColors;
+  mainWindow = new BrowserWindow({
+    width: 1120,
+    height: 760,
+    minWidth: 820,
+    minHeight: 580,
+    title: '懒人工具箱',
+    icon: getIconPath(),
+    autoHideMenuBar: true,
+    show: false,
+    backgroundColor: isDark ? '#191A1D' : '#F3F5F8',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      nodeIntegration: false,
+      contextIsolation: true,
+      spellcheck: false,
+    },
+  });
+
+  mainWindow.removeMenu();
+  mainWindow.loadURL(APP_URL);
+  mainWindow.once('ready-to-show', () => {
+    mainWindow.show();
+    mainWindow.focus();
+  });
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (url.startsWith(APP_URL)) return { action: 'allow' };
+    shell.openExternal(url).catch(() => {});
+    return { action: 'deny' };
+  });
+  mainWindow.webContents.on('will-navigate', (event, url) => {
+    if (url.startsWith(APP_URL)) return;
+    event.preventDefault();
+    shell.openExternal(url).catch(() => {});
+  });
+  mainWindow.on('close', (event) => {
+    if (!isQuitting) {
+      event.preventDefault();
+      mainWindow.hide();
+    }
+  });
+}
+
+const autoStart = createAutoStartManager({ app, onChanged: () => trayManager?.rebuild() });
+const clipboardSync = createClipboardSync({
+  clipboard,
+  nativeImage,
+  getServerHandle: () => serverHandle,
+  isQuitting: () => isQuitting,
+});
+const popupManager = createPopupManager({
+  BrowserWindow,
+  ipcMain,
+  nativeTheme,
+  screen,
+  appUrl: APP_URL,
+  electronDir: __dirname,
+  showMainWindow,
+  isQuitting: () => isQuitting,
+});
+const windowManager = createWindowManager({ app, screen });
+const recentFilesManager = createRecentFilesManager({ app, shell });
+const pasteToFileManager = createPasteToFileManager({
+  app,
+  clipboard,
+  shell,
+  electronDir: __dirname,
+  windowManager,
+  showSimpleNotification,
+});
+const pinImageManager = createPinImageManager({
+  app,
+  BrowserWindow,
+  clipboard,
+  ipcMain,
+  nativeImage,
+  screen,
+  shell,
+  electronDir: __dirname,
+  getServerHandle: () => serverHandle,
+  showSimpleNotification,
+});
+const hotkeyManager = createHotkeyManager({
+  globalShortcut,
+  onChanged: () => trayManager?.rebuild(),
+});
+
+let appIndexer = null;
+let launcher = null;
+let dockManager = null;
+
+function buildHotkeyHandlers() {
+  return {
+    launcher: () => launcher?.toggle('launch'),
+    clipboard: () => launcher?.toggle('clipboard'),
+    pasteFile: () => { pasteToFileManager.pasteNow(); },
+    pinImage: () => { pinImageManager.pinFromClipboardOrClip(); },
+    topmost: () => {
+      const res = windowManager.toggleTopmost();
+      if (res.ok) {
+        showSimpleNotification(
+          res.topmost ? '窗口已置顶' : '已取消置顶',
+          res.title || '当前活动窗口'
+        );
+      } else {
+        showSimpleNotification('未置顶窗口', res.error || '请先选中要置顶的窗口');
+      }
+    },
+  };
+}
+
+const DROPPED_FILES_MIME = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.bmp': 'image/bmp',
+  '.avif': 'image/avif',
+  '.heic': 'image/heic',
+  '.heif': 'image/heif',
+  '.mp4': 'video/mp4',
+  '.mov': 'video/quicktime',
+  '.mkv': 'video/x-matroska',
+  '.webm': 'video/webm',
+  '.avi': 'video/x-msvideo',
+  '.mp3': 'audio/mpeg',
+  '.m4a': 'audio/mp4',
+  '.wav': 'audio/wav',
+};
+const stagedDropTokens = new Map();
+
+function pruneStagedDropTokens() {
+  const now = Date.now();
+  for (const [key, entry] of stagedDropTokens.entries()) {
+    if (now - entry.createdAt > 60_000) stagedDropTokens.delete(key);
+  }
+  while (stagedDropTokens.size > 5) {
+    const firstKey = stagedDropTokens.keys().next().value;
+    if (!firstKey) break;
+    stagedDropTokens.delete(firstKey);
+  }
+}
+
+function openMainWithFiles(targetModule, filePaths) {
+  const validPaths = (Array.isArray(filePaths) ? filePaths : []).filter(
+    (p) => typeof p === 'string' && p && fs.existsSync(p) && fs.statSync(p).isFile()
+  );
+  if (validPaths.length === 0) return;
+  pruneStagedDropTokens();
+  const token = crypto.randomBytes(12).toString('hex');
+  stagedDropTokens.set(token, { targetModule, paths: validPaths, createdAt: Date.now() });
+
+  showMainWindow();
+  const sendPayload = () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('desktop:receive-files', { target: targetModule, token });
+    }
+  };
+  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isLoading()) {
+    sendPayload();
+  } else if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.once('did-finish-load', sendPayload);
+  }
+}
+
+function registerDesktopIpc() {
+  ipcMain.handle('desktop:get-auto-launch', () => autoStart.getEnabled());
+  ipcMain.handle('desktop:set-auto-launch', (_e, enabled) => autoStart.setEnabled(Boolean(enabled)));
+  ipcMain.handle('desktop:get-hotkey-status', () => hotkeyManager.getStatus());
+  ipcMain.handle('desktop:paste-clipboard-to-file', () => pasteToFileManager.pasteNow());
+  ipcMain.handle('desktop:pin-clipboard-image', (_e, clipId) =>
+    pinImageManager.pinFromClipboardOrClip(clipId || '')
+  );
+  ipcMain.handle('desktop:open-launcher', (_e, tab) => {
+    launcher?.open(tab === 'clipboard' ? 'clipboard' : tab === 'files' ? 'files' : 'launch');
+    return true;
+  });
+  ipcMain.handle('desktop:consume-dropped-files', (_e, token) => {
+    if (!token || !stagedDropTokens.has(token)) return [];
+    const entry = stagedDropTokens.get(token);
+    stagedDropTokens.delete(token);
+    if (!entry || Date.now() - entry.createdAt > 60_000) return [];
+    const files = [];
+    for (const filePath of entry.paths) {
+      try {
+        if (!fs.existsSync(filePath)) continue;
+        const data = fs.readFileSync(filePath);
+        const ext = path.extname(filePath).toLowerCase();
+        files.push({
+          name: path.basename(filePath),
+          mimeType: DROPPED_FILES_MIME[ext] || 'application/octet-stream',
+          data,
+        });
+      } catch {
+        // skip unreadable file
+      }
+    }
+    return files;
+  });
+  ipcMain.on('desktop:ignore-clipboard-text', (_e, text) => clipboardSync.ignoreNextText(text));
+}
+
+async function quitCleanly() {
+  isQuitting = true;
+  if (serverHandle) {
+    try {
+      await serverHandle.stop();
+    } catch {
+      // ignore
+    }
+  }
+  app.quit();
+}
+
+app.setAppUserModelId('cn.lazytoolbox.app');
+app.on('second-instance', () => showMainWindow());
+
+app.whenReady().then(async () => {
+  try {
+    const serverEntry = pathToFileURL(path.join(__dirname, '..', 'server', 'index.mjs')).href;
+    const mod = await import(serverEntry);
+    const dataDir = getPortableDataDir();
+    const distDir = path.join(__dirname, '..', 'dist');
+    const apkPath = path.join(__dirname, '..', 'downloads', 'lazy-toolbox.apk');
+
+    serverHandle = await mod.startServer({
+      port: PORT,
+      dataDir,
+      distDir,
+      apkPath: fs.existsSync(apkPath) ? apkPath : undefined,
+      onNativeNotify: (title, body, event) => {
+        if (event) popupManager.show(event);
+        else showSimpleNotification(title, body);
+      },
+      onReminderResolved: (resolved) => {
+        popupManager.handleResolved(resolved);
+        dockManager?.refresh();
+      },
+      onClipAdded: (clip, meta) => {
+        clipboardSync.handleExternalClipAdded(clip, meta);
+        dockManager?.refresh({ newClipAt: Date.now() });
+      },
+      onOpenOnPc: (url) => {
+        if (/^https?:\/\//i.test(String(url || ''))) {
+          shell.openExternal(url).catch(() => {});
+        }
+      },
+      onSettingsChanged: (next) => {
+        clipboardSync.setEnabled(next?.autoSyncClipboard);
+        if (!hotkeyManager.matchesSettings(next)) {
+          hotkeyManager.registerAll(next, buildHotkeyHandlers());
+        }
+        dockManager?.applySettings(next);
+        trayManager?.rebuild();
+      },
+    });
+
+    appIndexer = createAppIndexer({ app, shell, dataDir });
+    launcher = createLauncherManager({
+      app,
+      BrowserWindow,
+      globalShortcut,
+      ipcMain,
+      nativeImage,
+      nativeTheme,
+      powerSaveBlocker,
+      screen,
+      shell,
+      electronDir: __dirname,
+      getIconPath,
+      getServerHandle: () => serverHandle,
+      appIndexer,
+      windowManager,
+      recentFilesManager,
+      clipboardSync,
+      hotkeyManager,
+      pasteToFileManager,
+      pinImageManager,
+      showMainWindow,
+      getMainWindow: () => mainWindow,
+      isQuitting: () => isQuitting,
+      onStatusChanged: () => {
+        trayManager?.rebuild();
+        dockManager?.refresh();
+      },
+    });
+    dockManager = createDockManager({
+      app,
+      BrowserWindow,
+      ipcMain,
+      nativeImage,
+      nativeTheme,
+      screen,
+      shell,
+      electronDir: __dirname,
+      dataDir,
+      appUrl: APP_URL,
+      getServerHandle: () => serverHandle,
+      windowManager,
+      clipboardSync,
+      launcher,
+      pasteToFileManager,
+      pinImageManager,
+      showMainWindow,
+      openMainWithFiles,
+      showSimpleNotification,
+      isQuitting: () => isQuitting,
+      onStatusChanged: () => trayManager?.rebuild(),
+    });
+    trayManager = createTrayManager({
+      Menu,
+      Tray,
+      nativeImage,
+      getIconPath,
+      appUrl: APP_URL,
+      getServerHandle: () => serverHandle,
+      clipboardSync,
+      launcher,
+      dockManager,
+      pasteToFileManager,
+      pinImageManager,
+      windowManager,
+      autoStart,
+      showMainWindow,
+      showSimpleNotification,
+      onQuit: quitCleanly,
+    });
+
+    registerDesktopIpc();
+    popupManager.registerIpc();
+    launcher.registerIpc();
+    dockManager.registerIpc();
+    pinImageManager.registerIpc();
+    clipboardSync.start(serverHandle.getSettings().autoSyncClipboard);
+    hotkeyManager.registerAll(serverHandle.getSettings(), buildHotkeyHandlers());
+    dockManager.start();
+    setTimeout(() => appIndexer?.warmUp(), 1500);
+
+    if (process.argv.includes('--enable-autostart')) {
+      autoStart.setEnabled(true);
+    }
+    if (!autoStart.isAutoStartLaunch) {
+      createWindow();
+    }
+    trayManager.create();
+  } catch (err) {
+    console.error('[electron] failed to boot:', err);
+    const { dialog } = require('electron');
+    dialog.showErrorBox('懒人工具箱启动失败', String(err?.message || err));
+    app.quit();
+  }
+});
+
+app.on('before-quit', () => {
+  isQuitting = true;
+  clipboardSync.stop();
+  popupManager.destroy();
+  dockManager?.destroy();
+  pinImageManager?.destroyAll();
+  launcher?.destroy();
+});
+
+app.on('will-quit', () => {
+  try {
+    globalShortcut.unregisterAll();
+  } catch {
+    // ignore
+  }
+});
+
+app.on('window-all-closed', () => {
+  if (isQuitting) app.quit();
+});

@@ -1,0 +1,457 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>懒人工具箱提醒</title>
+    <style>
+      :root {
+        --card-bg: #ffffff;
+        --card-border: rgba(15, 23, 42, 0.11);
+        --card-shadow: 0 12px 32px rgba(15, 23, 42, 0.16), 0 2px 6px rgba(15, 23, 42, 0.06);
+        --text-primary: #1a1d21;
+        --text-secondary: #5c6573;
+        --text-muted: #7b8494;
+        --accent: #0067c0;
+        --accent-hover: #005a9e;
+        --accent-fg: #ffffff;
+        --sec-bg: #f3f5f8;
+        --sec-hover: #e6eaef;
+        --sec-border: rgba(15, 23, 42, 0.08);
+        --close-hover: rgba(15, 23, 42, 0.07);
+        --badge-bg: #eef2f7;
+        --badge-fg: #4b5563;
+        --success-bg: #e7f6ec;
+        --success-fg: #0f7b3e;
+        --success-border: rgba(15, 123, 62, 0.2);
+        --water-bg: #e8f3fe;
+        --water-fg: #0067c0;
+        --med-bg: #eaf1fb;
+        --med-fg: #0067c0;
+        --bill-bg: #fef3e2;
+        --bill-fg: #b45309;
+      }
+
+      html[data-theme="dark"] {
+        --card-bg: #24262b;
+        --card-border: rgba(255, 255, 255, 0.12);
+        --card-shadow: 0 14px 36px rgba(0, 0, 0, 0.48), 0 2px 8px rgba(0, 0, 0, 0.28);
+        --text-primary: #f3f5f8;
+        --text-secondary: #a1adc0;
+        --text-muted: #8d99ab;
+        --accent: #60cdff;
+        --accent-hover: #7ad6ff;
+        --accent-fg: #0a1622;
+        --sec-bg: #2e3138;
+        --sec-hover: #393d46;
+        --sec-border: rgba(255, 255, 255, 0.08);
+        --close-hover: rgba(255, 255, 255, 0.1);
+        --badge-bg: rgba(255, 255, 255, 0.09);
+        --badge-fg: #c9d2e0;
+        --success-bg: rgba(52, 211, 153, 0.15);
+        --success-fg: #6ee7b7;
+        --success-border: rgba(110, 231, 183, 0.28);
+        --water-bg: rgba(96, 205, 255, 0.15);
+        --water-fg: #60cdff;
+        --med-bg: rgba(96, 205, 255, 0.15);
+        --med-fg: #60cdff;
+        --bill-bg: rgba(251, 191, 36, 0.16);
+        --bill-fg: #fbbf24;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        background: transparent;
+        overflow: hidden;
+        user-select: none;
+        font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "PingFang SC", sans-serif;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      .stage {
+        width: 100%;
+        height: 100%;
+        padding: 12px;
+        display: flex;
+        align-items: flex-end;
+        justify-content: center;
+      }
+
+      .card {
+        width: 356px;
+        background: var(--card-bg);
+        border: 1px solid var(--card-border);
+        border-radius: 12px;
+        box-shadow: var(--card-shadow);
+        padding: 14px;
+        opacity: 0;
+        transform: translateY(14px);
+        transition: opacity 200ms cubic-bezier(0.22, 1, 0.36, 1),
+          transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+      }
+
+      .card.visible {
+        opacity: 1;
+        transform: translateY(0);
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        .card {
+          transition: none;
+          transform: none;
+        }
+      }
+
+      .top-row {
+        display: flex;
+        align-items: flex-start;
+        gap: 11px;
+      }
+
+      .icon-pill {
+        width: 36px;
+        height: 36px;
+        border-radius: 10px;
+        flex-shrink: 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: var(--water-bg);
+        color: var(--water-fg);
+      }
+
+      .icon-pill.type-med {
+        background: var(--med-bg);
+        color: var(--med-fg);
+      }
+
+      .icon-pill.type-bill {
+        background: var(--bill-bg);
+        color: var(--bill-fg);
+      }
+
+      .text-area {
+        flex: 1;
+        min-width: 0;
+        cursor: pointer;
+        border-radius: 6px;
+        padding: 1px 2px;
+      }
+
+      .text-area:hover .title {
+        color: var(--accent);
+      }
+
+      .title-row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+      }
+
+      .title {
+        font-size: 14px;
+        font-weight: 600;
+        line-height: 1.35;
+        color: var(--text-primary);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        transition: color 120ms ease;
+      }
+
+      .queue-badge {
+        flex-shrink: 0;
+        font-size: 11px;
+        font-weight: 500;
+        padding: 1px 6px;
+        border-radius: 999px;
+        background: var(--badge-bg);
+        color: var(--badge-fg);
+      }
+
+      .message {
+        margin-top: 2px;
+        font-size: 12.5px;
+        line-height: 1.4;
+        color: var(--text-secondary);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .close-btn {
+        width: 28px;
+        height: 28px;
+        margin: -2px -4px 0 0;
+        border: none;
+        border-radius: 7px;
+        background: transparent;
+        color: var(--text-muted);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        cursor: pointer;
+        flex-shrink: 0;
+        transition: background-color 120ms ease, color 120ms ease;
+      }
+
+      .close-btn:hover {
+        background: var(--close-hover);
+        color: var(--text-primary);
+      }
+
+      .actions {
+        margin-top: 12px;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+
+      .btn {
+        height: 36px;
+        border-radius: 8px;
+        border: 1px solid transparent;
+        font-family: inherit;
+        font-size: 13px;
+        font-weight: 600;
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        transition: background-color 120ms ease, opacity 120ms ease, transform 80ms ease;
+      }
+
+      .btn:active:not(:disabled) {
+        transform: scale(0.98);
+      }
+
+      .btn:disabled {
+        opacity: 0.65;
+        cursor: default;
+      }
+
+      .btn-primary {
+        flex: 1;
+        background: var(--accent);
+        color: var(--accent-fg);
+      }
+
+      .btn-primary:hover:not(:disabled) {
+        background: var(--accent-hover);
+      }
+
+      .btn-secondary {
+        padding: 0 12px;
+        background: var(--sec-bg);
+        color: var(--text-primary);
+        border-color: var(--sec-border);
+        font-weight: 500;
+      }
+
+      .btn-secondary:hover:not(:disabled) {
+        background: var(--sec-hover);
+      }
+
+      .feedback {
+        margin-top: 12px;
+        height: 36px;
+        border-radius: 8px;
+        padding: 0 12px;
+        display: none;
+        align-items: center;
+        justify-content: center;
+        gap: 7px;
+        font-size: 13px;
+        font-weight: 600;
+        background: var(--success-bg);
+        color: var(--success-fg);
+        border: 1px solid var(--success-border);
+      }
+
+      .feedback.show {
+        display: flex;
+      }
+
+      .actions.hidden {
+        display: none;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="stage">
+      <div id="card" class="card" role="alertdialog" aria-live="assertive">
+        <div class="top-row">
+          <div id="iconPill" class="icon-pill"></div>
+          <div id="textArea" class="text-area" title="点击打开主窗口">
+            <div class="title-row">
+              <div id="title" class="title">提醒</div>
+              <span id="queueBadge" class="queue-badge" style="display: none"></span>
+            </div>
+            <div id="message" class="message"></div>
+          </div>
+          <button id="closeBtn" class="close-btn" type="button" aria-label="关闭提醒" title="关闭">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <path d="M18 6 6 18M6 6l12 12" />
+            </svg>
+          </button>
+        </div>
+
+        <div id="actions" class="actions">
+          <button id="primaryBtn" class="btn btn-primary" type="button">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M20 6 9 17l-5-5" />
+            </svg>
+            <span id="primaryLabel">喝了 +1 杯</span>
+          </button>
+          <button id="snoozeBtn" class="btn btn-secondary" type="button">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="9" />
+              <path d="M12 7v5l3 2" />
+            </svg>
+            <span>10 分钟后</span>
+          </button>
+        </div>
+
+        <div id="feedback" class="feedback">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M20 6 9 17l-5-5" />
+          </svg>
+          <span id="feedbackText">已打卡</span>
+        </div>
+      </div>
+    </div>
+
+    <script>
+      const ICONS = {
+        water: `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2.7s6.5 6.8 6.5 11.3a6.5 6.5 0 1 1-13 0C5.5 9.5 12 2.7 12 2.7Z"/></svg>`,
+        med: `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m10.5 20.5 10-10a4.95 4.95 0 1 0-7-7l-10 10a4.95 4.95 0 1 0 7 7Z"/><path d="m8.5 8.5 7 7"/></svg>`,
+        bill: `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>`,
+      };
+
+      const card = document.getElementById('card');
+      const iconPill = document.getElementById('iconPill');
+      const textArea = document.getElementById('textArea');
+      const titleEl = document.getElementById('title');
+      const messageEl = document.getElementById('message');
+      const queueBadge = document.getElementById('queueBadge');
+      const closeBtn = document.getElementById('closeBtn');
+      const actionsEl = document.getElementById('actions');
+      const primaryBtn = document.getElementById('primaryBtn');
+      const primaryLabel = document.getElementById('primaryLabel');
+      const snoozeBtn = document.getElementById('snoozeBtn');
+      const feedbackEl = document.getElementById('feedback');
+      const feedbackText = document.getElementById('feedbackText');
+
+      let currentEvent = null;
+      let busy = false;
+
+      function playChime() {
+        try {
+          const AudioCtx = window.AudioContext || window.webkitAudioContext;
+          if (!AudioCtx) return;
+          const ctx = new AudioCtx();
+          const now = ctx.currentTime;
+          const notes = [587.33, 880.0];
+          notes.forEach((freq, idx) => {
+            const osc = ctx.createOscillator();
+            const gain = ctx.createGain();
+            osc.type = 'sine';
+            osc.frequency.setValueAtTime(freq, now + idx * 0.12);
+            gain.gain.setValueAtTime(0.0001, now + idx * 0.12);
+            gain.gain.exponentialRampToValueAtTime(0.07, now + idx * 0.12 + 0.02);
+            gain.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.12 + 0.34);
+            osc.connect(gain);
+            gain.connect(ctx.destination);
+            osc.start(now + idx * 0.12);
+            osc.stop(now + idx * 0.12 + 0.38);
+          });
+          setTimeout(() => ctx.close().catch(() => {}), 900);
+        } catch {}
+      }
+
+      function renderEvent(payload) {
+        const event = payload && payload.event ? payload.event : null;
+        if (!event) return;
+        currentEvent = event;
+        busy = false;
+
+        document.documentElement.setAttribute('data-theme', payload.isDark ? 'dark' : 'light');
+
+        const type = event.type === 'med' || event.type === 'bill' ? event.type : 'water';
+        iconPill.className = 'icon-pill type-' + type;
+        iconPill.innerHTML = ICONS[type];
+
+        titleEl.textContent = event.title || '提醒';
+        messageEl.textContent = event.message || '';
+
+        const queueCount = Number(payload.queueCount) || 0;
+        if (queueCount > 0) {
+          queueBadge.textContent = '+' + queueCount + ' 条待处理';
+          queueBadge.style.display = 'inline-block';
+        } else {
+          queueBadge.style.display = 'none';
+        }
+
+        primaryLabel.textContent =
+          type === 'water' ? '喝了 +1 杯' : type === 'med' ? '吃了，打卡' : '已处理';
+
+        actionsEl.classList.remove('hidden');
+        feedbackEl.classList.remove('show');
+        primaryBtn.disabled = false;
+        snoozeBtn.disabled = false;
+
+        card.classList.remove('visible');
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => card.classList.add('visible'));
+        });
+
+        playChime();
+      }
+
+      async function handleAction(type) {
+        if (!currentEvent || busy) return;
+        if (type === 'dismiss' || type === 'openApp') {
+          window.lazyPopup.action(type, currentEvent);
+          return;
+        }
+        busy = true;
+        primaryBtn.disabled = true;
+        snoozeBtn.disabled = true;
+        try {
+          const res = await window.lazyPopup.action(type, currentEvent, { minutes: 10 });
+          if (res && res.feedback) {
+            feedbackText.textContent = res.feedback;
+          } else {
+            feedbackText.textContent = type === 'snooze' ? '10 分钟后再提醒' : '已打卡';
+          }
+          actionsEl.classList.add('hidden');
+          feedbackEl.classList.add('show');
+        } catch {
+          busy = false;
+          primaryBtn.disabled = false;
+          snoozeBtn.disabled = false;
+        }
+      }
+
+      primaryBtn.addEventListener('click', () => handleAction('complete'));
+      snoozeBtn.addEventListener('click', () => handleAction('snooze'));
+      closeBtn.addEventListener('click', () => handleAction('dismiss'));
+      textArea.addEventListener('click', () => handleAction('openApp'));
+
+      card.addEventListener('mouseenter', () => window.lazyPopup.setHover(true));
+      card.addEventListener('mouseleave', () => window.lazyPopup.setHover(false));
+
+      window.lazyPopup.onShow(renderEvent);
+    </script>
+  </body>
+</html>
