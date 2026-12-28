@@ -74,12 +74,13 @@ public class ShareReceiverActivity extends Activity {
             }
 
             String text = extraText.trim();
+            String opId = java.util.UUID.randomUUID().toString();
             try {
-                PcHttpHelper.postTextClip(origin, text, "android-share", openOnPc);
+                PcHttpHelper.postTextClip(origin, text, "android-share", openOnPc, opId);
                 LazyPrefs.setLastSentSignature(this, "t:" + text.hashCode());
                 toastAndFinish(openOnPc ? "已在电脑打开" : "已发到电脑，直接 Ctrl+V");
             } catch (Exception e) {
-                LazyPrefs.enqueuePendingShare(this, text, openOnPc);
+                LazyPrefs.enqueuePendingShare(this, text, openOnPc, opId);
                 toastAndFinish("电脑离线，已暂存待同步");
             }
         }).start();

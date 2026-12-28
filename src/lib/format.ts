@@ -98,7 +98,7 @@ export function isPreviewableFile(fileName: string | null, mimeType: string): 'p
 }
 
 export function applyGithubMirror(url: string, useMirror: boolean, mirrorPrefix: string): string {
-  if (!useMirror || !mirrorPrefix.trim()) return url;
+  if (!useMirror || !/^https?:\/\//i.test(mirrorPrefix.trim())) return url;
   if (!url.startsWith('https://github.com/')) return url;
   const prefix = mirrorPrefix.trim().endsWith('/')
     ? mirrorPrefix.trim()

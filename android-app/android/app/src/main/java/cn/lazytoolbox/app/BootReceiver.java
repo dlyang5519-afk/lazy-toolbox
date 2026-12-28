@@ -10,6 +10,8 @@ public class BootReceiver extends BroadcastReceiver {
         if (intent == null || intent.getAction() == null) return;
         ReminderAlarmScheduler.rescheduleAll(context);
         LazyWidgetProvider.refreshAll(context);
-        ClipboardSyncService.startIfEnabled(context);
+        if (android.os.Build.VERSION.SDK_INT < 35 && Intent.ACTION_BOOT_COMPLETED.equals(intent.getAction())) {
+            ClipboardSyncService.startIfEnabled(context);
+        }
     }
 }

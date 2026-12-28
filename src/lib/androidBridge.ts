@@ -6,16 +6,25 @@ export interface NativeSyncStatus {
   notificationsAllowed: boolean;
   exactAlarmAllowed?: boolean;
   storageAllowed?: boolean;
+  installed?: boolean;
+}
+
+export interface NativeReminderSnapshot {
+  reminders: unknown[];
+  waterLogs: Record<string, number>;
+  revision: number;
+  acknowledged: string[];
 }
 
 export interface NativeReminderAction {
+  opId: string;
   kind: 'checkin' | 'water' | 'snooze';
   reminderId?: string;
   slotKey?: string;
   dateKey?: string;
   delta?: number;
   minutes?: number;
-  ts?: number;
+  ts: number;
 }
 
 export interface PhoneRecentFile {
@@ -29,6 +38,7 @@ export interface PhoneRecentFile {
 }
 
 export interface PendingShareItem {
+  opId: string;
   text: string;
   openOnPc?: boolean;
   createdAt?: number;
@@ -61,9 +71,12 @@ interface LazyNativePluginApi {
     onlyIfChanged?: boolean;
   }) => Promise<{ ok: boolean; kind?: string; skipped?: boolean; empty?: boolean; error?: string }>;
   discoverPc: (opts?: { timeoutMs?: number }) => Promise<{ found: boolean; url?: string }>;
-  consumePendingShares: () => Promise<{ items: PendingShareItem[] }>;
-  syncReminders: (opts: { reminders: unknown[]; waterLogs: Record<string, number> }) => Promise<NativeSyncStatus>;
-  consumePendingReminderActions: () => Promise<{ actions: NativeReminderAction[] }>;
+  consumePendingShares: (opts: { acknowledged: string[] }) => Promise<{ items: PendingShareItem[] }>;
+  syncReminders: (opts: { reminders: unknown[]; waterLogs: Record<string, number>; nativeIds: string[]; pending: unknown[]; revision: number }) => Promise<NativeSyncStatus>;
+  consumePendingReminderActions: () => Promise<{
+    actions: NativeReminderAction[];
+    snapshot?: NativeReminderSnapshot | null;
+  }>;
   testNativeReminder: (opts?: { type?: 'med' | 'water' }) => Promise<{ ok: boolean }>;
   openExactAlarmSettings: () => Promise<NativeSyncStatus>;
   requestStoragePermission: () => Promise<{ hasPermission: boolean }>;
@@ -131,22 +144,25 @@ export const androidBridge = {
     if (!p) return { found: false };
     return p.discoverPc({ timeoutMs });
   },
-  consumePendingShares: async () => {
+  consumePendingShares: async (acknowledged: string[] = []) => {
     const p = getPlugin();
     if (!p) return [];
-    const res = await p.consumePendingShares();
+    const res = await p.consumePendingShares({ acknowledged });
     return Array.isArray(res?.items) ? res.items : [];
   },
-  syncReminders: async (reminders: unknown[], waterLogs: Record<string, number>) => {
+  syncReminders: async (reminders: unknown[], waterLogs: Record<string, number>, nativeIds: string[], pending: unknown[], revision: number) => {
     const p = getPlugin();
     if (!p) return null;
-    return p.syncReminders({ reminders, waterLogs });
+    return p.syncReminders({ reminders, waterLogs, nativeIds, pending, revision });
   },
   consumePendingReminderActions: async () => {
     const p = getPlugin();
-    if (!p) return [];
+    if (!p) return { actions: [], snapshot: null };
     const res = await p.consumePendingReminderActions();
-    return Array.isArray(res?.actions) ? res.actions : [];
+    return {
+      actions: Array.isArray(res?.actions) ? res.actions : [],
+      snapshot: res?.snapshot || null,
+    };
   },
   testNativeReminder: async (type: 'med' | 'water' = 'med') => {
     const p = getPlugin();

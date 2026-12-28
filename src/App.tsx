@@ -1,10 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Monitor, Moon, QrCode, Settings, Sun } from 'lucide-react';
 import { api } from './api';
-import { androidBridge } from './lib/androidBridge';
 import { getTodayKey } from './lib/format';
 import { playGentleChime } from './lib/sound';
-import { checkLocalRemindersDue } from './lib/localScheduler';
 import { compressImageFile } from './lib/imageCompress';
 import { extractAudioInBrowser } from './lib/audioExtract';
 import {
@@ -20,7 +18,6 @@ import {
   loadOfflineSnapshot,
   resolveServerUrl,
   saveOfflineSnapshot,
-  setOfflineDirty,
   setServerOrigin,
 } from './lib/offlineStore';
 import { useToolboxSync } from './hooks/useToolboxSync';
@@ -91,7 +88,9 @@ export function App() {
   const [qrOpen, setQrOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [previewClip, setPreviewClip] = useState<ClipItem | null>(null);
-  const [dueAlert, setDueAlert] = useState<DueReminderEvent | null>(null);
+  const [alerts, setAlerts] = useState<DueReminderEvent[]>([]);
+  const dueAlert = alerts[0] || null;
+  const dismissAlert = () => setAlerts(items => items.slice(1));
   const [dropOverlay, setDropOverlay] = useState(false);
   const [dropKind, setDropKind] = useState<DropContentKind>('other');
   const [compressIncoming, setCompressIncoming] = useState<File[]>([]);
@@ -109,59 +108,8 @@ export function App() {
   useEffect(() => { settingsRef.current = settings; }, [settings]);
 
   useEffect(() => {
-    saveOfflineSnapshot({ reminders, waterLogs, clips, software, settings });
-  }, [reminders, waterLogs, clips, software, settings]);
-
-  // Keep native Android exact alarms & home-screen widget synced
-  useEffect(() => {
-    if (!androidBridge.isAvailable()) return;
-    const t = window.setTimeout(() => {
-      androidBridge.syncReminders(reminders, waterLogs).catch(() => {});
-    }, 300);
-    return () => window.clearTimeout(t);
-  }, [reminders, waterLogs]);
-
-  // Drain reminder checkins/water taps performed in Android notifications or widget
-  const drainNativeReminderActions = useCallback(async () => {
-    if (!androidBridge.isAvailable()) return;
-    const actions = await androidBridge.consumePendingReminderActions().catch(() => []);
-    if (!actions.length) return;
-
-    let touched = false;
-    for (const act of actions) {
-      if (act.kind === 'water' && act.dateKey) {
-        const dKey = act.dateKey;
-        const delta = Number(act.delta) || 1;
-        setWaterLogs((prev) => ({ ...prev, [dKey]: Math.max(0, (prev[dKey] || 0) + delta) }));
-        touched = true;
-      } else if (act.kind === 'checkin' && act.reminderId && act.slotKey) {
-        const ts = Number(act.ts) || Date.now();
-        setReminders((prev) =>
-          prev.map((r) =>
-            r.id === act.reminderId
-              ? { ...r, checkins: { ...(r.checkins || {}), [act.slotKey!]: ts }, snoozedUntil: null }
-              : r
-          )
-        );
-        touched = true;
-      }
-    }
-    if (touched) setOfflineDirty(true);
-  }, []);
-
-  useEffect(() => {
-    if (!androidBridge.isAvailable()) return;
-    drainNativeReminderActions();
-    const onVisible = () => {
-      if (document.visibilityState === 'visible') drainNativeReminderActions();
-    };
-    window.addEventListener('focus', drainNativeReminderActions);
-    document.addEventListener('visibilitychange', onVisible);
-    return () => {
-      window.removeEventListener('focus', drainNativeReminderActions);
-      document.removeEventListener('visibilitychange', onVisible);
-    };
-  }, [drainNativeReminderActions]);
+    saveOfflineSnapshot({ reminders: remindersRef.current, waterLogs: waterLogsRef.current, clips, software, settings });
+  }, [clips, software, settings]);
 
   const pushToast = useCallback(
     (
@@ -177,7 +125,8 @@ export function App() {
   );
 
   const triggerDueAlert = useCallback((payload: DueReminderEvent) => {
-    setDueAlert(payload);
+    setAlerts(items => items.some(item => item.reminderId === payload.reminderId &&
+      item.slotKey === payload.slotKey) ? items : [...items, payload]);
     playGentleChime();
     try { navigator.vibrate?.([200, 100, 200]); } catch { /* ignore */ }
   }, []);
@@ -188,6 +137,12 @@ export function App() {
     pendingQueue,
     refreshPendingQueue,
     syncWithServer,
+    dispatchReminder,
+    dispatchClipUpdate,
+    dispatchClipDelete,
+    dispatchSettings,
+    hasPendingClipEdits,
+    applyRemoteClips,
   } = useToolboxSync({
     remindersRef,
     waterLogsRef,
@@ -199,7 +154,7 @@ export function App() {
     setSettings,
     setNetwork,
     setApkInfo,
-    setDueAlert,
+    setAlerts,
     triggerDueAlert,
     pushToast,
     setPcOrigin,
@@ -214,39 +169,50 @@ export function App() {
     setTheme((prev) => (prev === 'system' ? 'light' : prev === 'light' ? 'dark' : 'system'));
   }, []);
 
-  useEffect(() => {
-    if (connectionStatus !== 'offline') return;
-    const timer = window.setInterval(() => {
-      checkLocalRemindersDue(remindersRef.current, waterLogsRef.current, triggerDueAlert);
-    }, 15_000);
-    return () => window.clearInterval(timer);
-  }, [connectionStatus, triggerDueAlert]);
-
   const handleUploadFiles = useCallback(
     async (files: File[]) => {
-      if (connectionStatus === 'offline') {
-        let queued = 0;
-        for (const file of files) {
+      const isNetErr = (err: unknown) => {
+        const status = (err as { status?: number })?.status;
+        return !(typeof status === 'number' && status >= 400 && status < 500);
+      };
+      let queued = 0;
+      let okCount = 0;
+      let wentOffline = connectionStatus === 'offline';
+
+      for (const file of files) {
+        const opId = createLocalId('q');
+        if (wentOffline) {
           try {
-            await enqueueOfflineFile(file);
+            await enqueueOfflineFile(file, opId);
             queued += 1;
           } catch (err) {
             pushToast((err as Error).message, 'error');
           }
+          continue;
         }
-        await refreshPendingQueue();
-        if (queued > 0) pushToast(`已暂存 ${queued} 个文件，电脑开机自动同步`, 'success');
-        return;
-      }
-      let okCount = 0;
-      for (const file of files) {
         try {
-          const { clip } = await api.uploadClipFile(file, file.name);
-          setClips((prev) => [clip, ...prev.filter((c) => c.id !== clip.id)]);
+          const { clip } = await api.uploadClipFile(file, file.name, '', opId);
+          if (clip) setClips((prev) => [clip, ...prev.filter((c) => c.id !== clip.id)]);
           okCount += 1;
         } catch (err) {
-          pushToast(`上传失败：${(err as Error).message}`, 'error');
+          if (isNetErr(err)) {
+            wentOffline = true;
+            setConnectionStatus('offline');
+            try {
+              await enqueueOfflineFile(file, opId);
+              queued += 1;
+            } catch (qErr) {
+              pushToast((qErr as Error).message, 'error');
+            }
+          } else {
+            pushToast(`上传失败：${(err as Error).message}`, 'error');
+          }
         }
+      }
+
+      if (queued > 0) {
+        await refreshPendingQueue();
+        pushToast(`已暂存 ${queued} 个文件，电脑开机自动同步`, 'success');
       }
       if (okCount > 0) {
         pushToast(
@@ -256,22 +222,35 @@ export function App() {
         );
       }
     },
-    [activeModule, connectionStatus, pushToast, refreshPendingQueue]
+    [activeModule, connectionStatus, pushToast, refreshPendingQueue, setConnectionStatus]
   );
 
   const handleAddTextClip = useCallback(
     async (text: string) => {
+      const opId = createLocalId('q');
       if (connectionStatus === 'offline') {
-        await enqueueOfflineText(text);
+        await enqueueOfflineText(text, false, opId);
         await refreshPendingQueue();
         pushToast('已暂存，电脑开机自动同步', 'success');
         return;
       }
-      const { clip } = await api.addTextClip(text);
-      setClips((prev) => [clip, ...prev.filter((c) => c.id !== clip.id)]);
-      pushToast('已发送到中转站', 'success');
+      try {
+        const { clip } = await api.addTextClip(text, false, { opId });
+        if (clip) setClips((prev) => [clip, ...prev.filter((c) => c.id !== clip.id)]);
+        pushToast('已发送到中转站', 'success');
+      } catch (err) {
+        const status = (err as { status?: number })?.status;
+        if (typeof status === 'number' && status >= 400 && status < 500) {
+          pushToast(`发送失败：${(err as Error).message}`, 'error');
+          return;
+        }
+        setConnectionStatus('offline');
+        await enqueueOfflineText(text, false, opId);
+        await refreshPendingQueue();
+        pushToast('电脑暂时离线，已暂存待同步', 'info');
+      }
     },
-    [connectionStatus, pushToast, refreshPendingQueue]
+    [connectionStatus, pushToast, refreshPendingQueue, setConnectionStatus]
   );
 
   useEffect(() => {
@@ -334,9 +313,12 @@ export function App() {
       try {
         const items = await window.lazyDesktop?.consumeDroppedFiles?.(token);
         if (!items || items.length === 0) return;
-        const files = items.map(
-          (it) => new File([it.data as BlobPart], it.name, { type: it.mimeType || 'application/octet-stream' })
-        );
+        const files: File[] = [];
+        for (const it of items) {
+          const response = await fetch('/api/desktop/drop', { headers: { 'X-Drop-Ticket': it.ticket } });
+          if (!response.ok) throw Error('文件不存在或已过期');
+          files.push(new File([await response.blob()], it.name, { type: it.mimeType }));
+        }
         if (target === 'compress') {
           setActiveModule('compress');
           setCompressIncoming(files);
@@ -407,110 +389,53 @@ export function App() {
     return new File([blob], clip.fileName || clip.storedName, { type: clip.mimeType || blob.type });
   };
 
+  const [today, setToday] = useState(() => getTodayKey());
+  useEffect(() => {
+    let timer: number;
+    const update = () => {
+      clearTimeout(timer);
+      setToday(getTodayKey());
+      timer = window.setTimeout(update, new Date().setHours(24, 0, 0, 50) - Date.now());
+    };
+    update();
+    window.addEventListener("focus", update);
+    return () => { clearTimeout(timer); window.removeEventListener("focus", update); };
+  }, []);
   const pendingCount = useMemo(() => {
-    const today = getTodayKey();
     let count = 0;
     for (const rem of reminders) {
       if (!rem.enabled || rem.type !== 'med') continue;
       for (const t of rem.times || []) if (!rem.checkins?.[`${today}|${t}`]) count += 1;
     }
     return count;
-  }, [reminders]);
+  }, [reminders, today]);
 
   const ThemeIcon = theme === 'light' ? Sun : theme === 'dark' ? Moon : Monitor;
 
-  const handleCheckin = async (id: string, slotKey: string, done: boolean) => {
-    const now = Date.now();
-    setReminders((prev) =>
-      prev.map((r) => {
-        if (r.id !== id) return r;
-        const nextCheckins = { ...(r.checkins || {}) };
-        if (done) nextCheckins[slotKey] = now;
-        else delete nextCheckins[slotKey];
-        return { ...r, checkins: nextCheckins };
-      })
-    );
-    if (connectionStatus === 'online') {
-      try {
-        const { reminder } = await api.checkinReminder(id, slotKey, done);
-        setReminders((prev) => prev.map((r) => (r.id === reminder.id ? reminder : r)));
-        return;
-      } catch { setConnectionStatus('offline'); }
-    }
-    setOfflineDirty(true);
+  const handleCheckin = async (reminderId: string, slotKey: string, done: boolean) => {
+    dispatchReminder({ kind: 'checkin', reminderId, slotKey, done });
   };
 
   const handleLogWater = async (delta: number) => {
-    const dateKey = getTodayKey();
-    setWaterLogs((prev) => ({ ...prev, [dateKey]: Math.max(0, (prev[dateKey] || 0) + delta) }));
-    if (connectionStatus === 'online') {
-      try {
-        const res = await api.logWater(dateKey, delta);
-        setWaterLogs((prev) => ({ ...prev, [res.date]: res.count }));
-        return;
-      } catch { setConnectionStatus('offline'); }
-    }
-    setOfflineDirty(true);
+    dispatchReminder({ kind: 'water', dateKey: getTodayKey(), delta });
   };
 
-  const handleCreateReminder = async (payload: Partial<Reminder>) => {
-    const localItem: Reminder = {
-      id: createLocalId('rem'),
-      type: payload.type || 'med',
-      title: payload.title || '提醒',
-      note: payload.note || '',
-      enabled: payload.enabled !== false,
-      times: payload.times,
-      intervalMinutes: payload.intervalMinutes,
-      startTime: payload.startTime,
-      endTime: payload.endTime,
-      dailyGoal: payload.dailyGoal,
-      cycle: payload.cycle,
-      dayOfMonth: payload.dayOfMonth,
-      targetDate: payload.targetDate,
-      remindDaysBefore: payload.remindDaysBefore,
-      time: payload.time,
-      checkins: {},
-      firedKeys: {},
-      createdAt: Date.now(),
-    };
-    if (connectionStatus === 'online') {
-      try {
-        const { reminder } = await api.createReminder(localItem);
-        setReminders((prev) => [...prev, reminder]);
-        pushToast('已添加提醒', 'success');
-        return;
-      } catch { setConnectionStatus('offline'); }
-    }
-    setReminders((prev) => [...prev, localItem]);
-    setOfflineDirty(true);
-    pushToast('已离线添加提醒，连上电脑会自动同步', 'success');
+  const handleCreateReminder = async (patch: Partial<Reminder>) => {
+    dispatchReminder({ kind: 'create', reminderId: createLocalId('rem'), patch });
+    pushToast('已添加提醒', 'success');
   };
 
-  const handleUpdateReminder = async (id: string, payload: Partial<Reminder>) => {
-    setReminders((prev) => prev.map((r) => (r.id === id ? { ...r, ...payload } : r)));
-    if (connectionStatus === 'online') {
-      try {
-        const { reminder } = await api.updateReminder(id, payload);
-        setReminders((prev) => prev.map((r) => (r.id === reminder.id ? reminder : r)));
-        return;
-      } catch { setConnectionStatus('offline'); }
-    }
-    setOfflineDirty(true);
+  const handleUpdateReminder = async (reminderId: string, patch: Partial<Reminder>) => {
+    dispatchReminder({ kind: 'update', reminderId, patch });
   };
 
-  const handleDeleteReminder = async (id: string) => {
-    setReminders((prev) => prev.filter((r) => r.id !== id));
-    if (connectionStatus === 'online') {
-      try { await api.deleteReminder(id); pushToast('已删除提醒', 'info'); return; }
-      catch { setConnectionStatus('offline'); }
-    }
-    setOfflineDirty(true);
-    pushToast('已离线删除提醒', 'info');
+  const handleDeleteReminder = async (reminderId: string) => {
+    dispatchReminder({ kind: 'delete', reminderId });
+    pushToast('已删除提醒', 'info');
   };
 
   const handleAlertComplete = async (alert: DueReminderEvent) => {
-    setDueAlert(null);
+    dismissAlert();
     if (alert.isTest) return;
     if (alert.type === 'water') await handleLogWater(1);
     else await handleCheckin(alert.reminderId, alert.slotKey, true);
@@ -518,18 +443,14 @@ export function App() {
   };
 
   const handleAlertSnooze = async (alert: DueReminderEvent) => {
-    setDueAlert(null);
+    dismissAlert();
     if (alert.isTest) return;
-    if (connectionStatus === 'online') api.snoozeReminder(alert.reminderId, 10, alert.slotKey).catch(() => {});
+    dispatchReminder({ kind: 'snooze', reminderId: alert.reminderId, slotKey: alert.slotKey, minutes: 10 });
     pushToast('10 分钟后再提醒你', 'info');
   };
 
   const handleSaveSettings = async (patch: Partial<AppSettings>) => {
-    setSettings((prev) => ({ ...prev, ...patch }));
-    if (connectionStatus === 'online') {
-      try { const { settings: next } = await api.updateSettings(patch); setSettings(next); }
-      catch { setConnectionStatus('offline'); }
-    }
+    dispatchSettings(patch);
   };
 
   const handleOpenQr = async () => {
@@ -627,24 +548,32 @@ export function App() {
                 onAddText={handleAddTextClip}
                 onUploadFiles={handleUploadFiles}
                 onUpdateClip={async (id, payload) => {
-                  if (connectionStatus === 'offline') { pushToast('电脑离线，暂无法同步修改', 'info'); return; }
-                  const { clip } = await api.updateClip(id, payload);
-                  setClips((prev) => prev.map((c) => (c.id === clip.id ? clip : c)));
+                  dispatchClipUpdate(id, payload);
                 }}
                 onDeleteClip={async (id) => {
-                  if (connectionStatus === 'offline') { pushToast('电脑离线，暂无法删除', 'info'); return; }
-                  await api.deleteClip(id);
-                  setClips((prev) => prev.filter((c) => c.id !== id));
+                  dispatchClipDelete([id]);
                 }}
                 onDeleteQueued={async (id) => {
                   await removeOfflineQueueItem(id);
                   await refreshPendingQueue();
                 }}
                 onClearAll={async () => {
-                  if (connectionStatus === 'offline') return;
-                  await api.clearClips();
-                  setClips((prev) => prev.filter((c) => c.pinned));
-                  pushToast('已清空非置顶内容', 'info');
+                  const unpinnedIds = clips.filter((c) => !c.pinned).map((c) => c.id);
+                  if (unpinnedIds.length === 0) return;
+                  if (connectionStatus === 'offline' || hasPendingClipEdits()) {
+                    dispatchClipDelete(unpinnedIds);
+                    pushToast('已清空非置顶内容（联网后自动同步）', 'info');
+                    return;
+                  }
+                  try {
+                    await api.clearClips();
+                    setClips((prev) => prev.filter((c) => c.pinned));
+                    pushToast('已清空非置顶内容', 'info');
+                  } catch {
+                    dispatchClipDelete(unpinnedIds);
+                    setConnectionStatus('offline');
+                    pushToast('电脑离线，已暂存清空操作', 'info');
+                  }
                 }}
                 onPreview={setPreviewClip}
                 onSendClipToCompress={async (clip) => {
@@ -661,7 +590,7 @@ export function App() {
                     setMediaIncoming([f]);
                   } catch (err) { pushToast((err as Error).message, 'error'); }
                 }}
-                onRefreshClips={() => { api.getClips().then((r) => setClips(r.clips)).catch(() => {}); }}
+                onRefreshClips={() => { api.getClips().then((r) => applyRemoteClips(r.clips)).catch(() => {}); }}
                 onToast={pushToast}
               />
             )}
@@ -727,7 +656,7 @@ export function App() {
         onDropFiles={handleGlobalDrop}
         onCancel={() => { dragCounterRef.current = 0; setDropOverlay(false); }}
       />
-      <ReminderAlertBar alert={dueAlert} onComplete={handleAlertComplete} onSnooze={handleAlertSnooze} onDismiss={() => setDueAlert(null)} />
+      <ReminderAlertBar alert={dueAlert} onComplete={handleAlertComplete} onSnooze={handleAlertSnooze} onDismiss={() => dismissAlert()} />
       <LanConnectModal
         open={qrOpen}
         network={network}

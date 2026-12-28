@@ -1,7 +1,8 @@
 ﻿param(
   [switch]$DebugBuild,
-  [int]$VersionCode = 2,
-  [string]$VersionName = '1.1.0',
+  [int]$VersionCode = 3,
+  [string]$VersionName = '1.1.1',
+  [switch]$BakeLanIp,
   [string]$Toolchain = 'D:\AI\AndroidToolchain'
 )
 $ErrorActionPreference = 'Stop'
@@ -33,14 +34,16 @@ if ($proxy.ProxyEnable -eq 1 -and $proxy.ProxyServer -match '^([^:;=]+):(\d+)$')
   $env:JAVA_TOOL_OPTIONS += " -Dhttps.proxyHost=$($Matches[1]) -Dhttps.proxyPort=$($Matches[2]) -Dhttp.proxyHost=$($Matches[1]) -Dhttp.proxyPort=$($Matches[2]) -Dhttp.nonProxyHosts=localhost|127.*"
 }
 
-# Detect default home LAN IP for first-boot auto-connect
+# Detect default home LAN IP for first-boot auto-connect (opt-in only to avoid leaking personal IP into public builds)
 $defaultPcUrl = ''
-try {
-  $ip = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
-    Where-Object { $_.IPAddress -match '^192\.168\.' -and $_.InterfaceAlias -notmatch 'vEthernet|WSL|Clash|TUN|TAP|VMware|VirtualBox' } |
-    Select-Object -First 1 -ExpandProperty IPAddress
-  if ($ip) { $defaultPcUrl = "http://${ip}:3838" }
-} catch { }
+if ($BakeLanIp) {
+  try {
+    $ip = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+      Where-Object { $_.IPAddress -match '^192\.168\.' -and $_.InterfaceAlias -notmatch 'vEthernet|WSL|Clash|TUN|TAP|VMware|VirtualBox' } |
+      Select-Object -First 1 -ExpandProperty IPAddress
+    if ($ip) { $defaultPcUrl = "http://${ip}:3838" }
+  } catch { }
+}
 Write-Host "Default PC LAN URL baked into APK: $defaultPcUrl"
 
 $env:VITE_ANDROID_SHELL = '1'

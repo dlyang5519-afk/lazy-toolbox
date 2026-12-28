@@ -46,7 +46,17 @@ const DESKTOP_CLASSES = new Set([
  * Enumerates visible top-level Windows apps via koffi (pure standard Win32 GUI APIs).
  * No hooks, no SendInput, no PowerShell, zero AV false-positive patterns.
  */
+function physicalArea(screen, display) {
+  const area = display.workArea;
+  if (screen.dipToScreenRect) return screen.dipToScreenRect(null, area);
+  const scale = display.scaleFactor || 1;
+  const origin = screen.dipToScreenPoint?.({ x: area.x, y: area.y }) ||
+    { x: Math.round(area.x * scale), y: Math.round(area.y * scale) };
+  return { ...origin, width: Math.round(area.width * scale), height: Math.round(area.height * scale) };
+}
+
 function createWindowManager({ app, screen }) {
+  const layeredByUs = new Set();
   const iconCache = new Map();
   let api = null;
   let loadAttempted = false;
@@ -71,10 +81,10 @@ function createWindowManager({ app, screen }) {
         GetWindowTextW: user32.func('int __stdcall GetWindowTextW(void *hwnd, uint16_t *buf, int maxCount)'),
         GetWindowLongW: user32.func('int32_t __stdcall GetWindowLongW(void *hwnd, int nIndex)'),
         SetWindowLongW: user32.func('int32_t __stdcall SetWindowLongW(void *hwnd, int nIndex, int32_t dwNewLong)'),
-        GetLayeredWindowAttributes: user32.func('bool __stdcall GetLayeredWindowAttributes(void *hwnd, uint32_t *pcrKey, uint8_t *pbAlpha, uint32_t *pdwFlags)'),
+        GetLayeredWindowAttributes: user32.func('bool __stdcall GetLayeredWindowAttributes(void *hwnd, _Out_ uint32_t *pcrKey, _Out_ uint8_t *pbAlpha, _Out_ uint32_t *pdwFlags)'),
         SetLayeredWindowAttributes: user32.func('bool __stdcall SetLayeredWindowAttributes(void *hwnd, uint32_t crKey, uint8_t bAlpha, uint32_t dwFlags)'),
         SetWindowPos: user32.func('bool __stdcall SetWindowPos(void *hwnd, intptr_t hwndInsertAfter, int x, int y, int cx, int cy, uint32_t flags)'),
-        GetWindowThreadProcessId: user32.func('uint32_t __stdcall GetWindowThreadProcessId(void *hwnd, uint32_t *pid)'),
+        GetWindowThreadProcessId: user32.func('uint32_t __stdcall GetWindowThreadProcessId(void *hwnd, _Out_ uint32_t *pid)'),
         IsIconic: user32.func('bool __stdcall IsIconic(void *hwnd)'),
         ShowWindow: user32.func('bool __stdcall ShowWindow(void *hwnd, int nCmdShow)'),
         SetForegroundWindow: user32.func('bool __stdcall SetForegroundWindow(void *hwnd)'),
@@ -85,9 +95,9 @@ function createWindowManager({ app, screen }) {
         GetWindowRect: user32.func('bool __stdcall GetWindowRect(void *hwnd, int32_t *rect)'),
         MonitorFromWindow: user32.func('void *__stdcall MonitorFromWindow(void *hwnd, uint32_t flags)'),
         GetMonitorInfoW: user32.func('bool __stdcall GetMonitorInfoW(void *hMonitor, int32_t *lpmi)'),
-        SHQueryUserNotificationState: shell32.func('int32_t __stdcall SHQueryUserNotificationState(int32_t *pquns)'),
+        SHQueryUserNotificationState: shell32.func('int32_t __stdcall SHQueryUserNotificationState(_Out_ int32_t *pquns)'),
         OpenProcess: kernel32.func('void *__stdcall OpenProcess(uint32_t access, bool inherit, uint32_t pid)'),
-        QueryFullProcessImageNameW: kernel32.func('bool __stdcall QueryFullProcessImageNameW(void *hProc, uint32_t flags, uint16_t *buf, uint32_t *size)'),
+        QueryFullProcessImageNameW: kernel32.func('bool __stdcall QueryFullProcessImageNameW(void *hProc, uint32_t flags, uint16_t *buf, _Inout_ uint32_t *size)'),
         CloseHandle: kernel32.func('bool __stdcall CloseHandle(void *handle)'),
       };
     } catch (err) {
@@ -186,7 +196,7 @@ function createWindowManager({ app, screen }) {
     }
     if (!displays.length) return false;
     for (const d of displays) {
-      const wa = d.workArea;
+      const wa = physicalArea(screen, d);
       const ix = Math.min(r, wa.x + wa.width) - Math.max(l, wa.x);
       const iy = Math.min(b, wa.y + wa.height) - Math.max(t, wa.y);
       if (ix >= 40 && iy >= 30) return false;
@@ -279,16 +289,25 @@ function createWindowManager({ app, screen }) {
       const LWA_ALPHA = 0x00000002;
       const exStyle = win32.GetWindowLongW(hwnd, GWL_EXSTYLE);
 
-      if (clamped < 100) {
-        if ((exStyle & WS_EX_LAYERED) === 0) {
-          win32.SetWindowLongW(hwnd, GWL_EXSTYLE, exStyle | WS_EX_LAYERED);
-        }
-        win32.SetLayeredWindowAttributes(hwnd, 0, Math.round((clamped / 100) * 255), LWA_ALPHA);
-      } else {
-        if ((exStyle & WS_EX_LAYERED) !== 0) {
-          win32.SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+      const pid = [0];
+      win32.GetWindowThreadProcessId(hwnd, pid);
+      const id = pid[0] + ':' + win32.koffi.address(hwnd);
+      const key = [0], flags = [0], alpha = [255];
+      const layered = (exStyle & WS_EX_LAYERED) !== 0;
+      if (layered && !win32.GetLayeredWindowAttributes(hwnd, key, alpha, flags)) {
+        return { ok: false, error: '窗口由应用自行合成，已保留原样' };
+      }
+      if (!layered && clamped < 100) {
+        win32.SetWindowLongW(hwnd, GWL_EXSTYLE, exStyle | WS_EX_LAYERED);
+        if (!(win32.GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_LAYERED)) return { ok: false };
+        layeredByUs.add(id);
+      }
+      if (layered || clamped < 100) {
+        const ok = win32.SetLayeredWindowAttributes(hwnd, key[0], Math.round(clamped * 255 / 100), flags[0] | LWA_ALPHA);
+        if ((clamped === 100 || !ok) && layeredByUs.delete(id)) {
           win32.SetWindowLongW(hwnd, GWL_EXSTYLE, exStyle & ~WS_EX_LAYERED);
         }
+        if (!ok) return { ok: false, error: '窗口不支持调整透明度' };
       }
       return { ok: true, opacity: clamped, title: readWindowText(win32, hwnd) };
     } catch (err) {
@@ -311,8 +330,8 @@ function createWindowManager({ app, screen }) {
       if (opacity < 80) {
         setWindowOpacity(hwndStr, 100);
       }
-      const wa = screen ? screen.getPrimaryDisplay().workArea : { x: 0, y: 0, width: 1280, height: 720 };
-      const rect = [0, 0, 0, 0];
+      const wa = screen ? physicalArea(screen, screen.getPrimaryDisplay()) : { x: 0, y: 0, width: 1280, height: 720 };
+      const rect = new Int32Array(4);
       win32.GetWindowRect(hwnd, rect);
       const rawW = rect[2] - rect[0];
       const rawH = rect[3] - rect[1];
@@ -346,7 +365,7 @@ function createWindowManager({ app, screen }) {
         const title = readWindowText(win32, hwnd);
         if (!title || SKIP_TITLES.has(title)) return true;
 
-        const rect = [0, 0, 0, 0];
+        const rect = new Int32Array(4);
         if (!win32.GetWindowRect(hwnd, rect)) return true;
         const opacity = readWindowOpacity(win32, hwnd, exStyle);
         if (isRectOffscreen(rect) || opacity < 60) {
@@ -400,7 +419,7 @@ function createWindowManager({ app, screen }) {
         if (!title || SKIP_TITLES.has(title)) return true;
 
         const minimized = Boolean(win32.IsIconic(hwnd));
-        const rect = [0, 0, 0, 0];
+        const rect = new Int32Array(4);
         const hasRect = !minimized && Boolean(win32.GetWindowRect(hwnd, rect));
         const offscreen = hasRect ? isRectOffscreen(rect) : false;
         const hwndVal = win32.koffi.address(hwnd);
@@ -490,7 +509,7 @@ function createWindowManager({ app, screen }) {
         if (DESKTOP_CLASSES.has(clsName)) return false;
       }
 
-      const rect = [0, 0, 0, 0];
+      const rect = new Int32Array(4);
       if (!win32.GetWindowRect(fg, rect)) return false;
 
       // MONITOR_DEFAULTTONEAREST = 2
@@ -498,7 +517,8 @@ function createWindowManager({ app, screen }) {
       if (!hMon) return false;
 
       // MONITORINFO: cbSize(40), rcMonitor(4x int32), rcWork(4x int32), dwFlags(uint32)
-      const mi = [40, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+      const mi = new Int32Array(10);
+      mi[0] = 40;
       if (!win32.GetMonitorInfoW(hMon, mi)) return false;
 
       const [l, t, r, b] = rect;
@@ -524,4 +544,4 @@ function createWindowManager({ app, screen }) {
   };
 }
 
-module.exports = { createWindowManager, buildPinyinKeys };
+module.exports = { createWindowManager, buildPinyinKeys, physicalArea };

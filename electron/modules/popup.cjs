@@ -155,17 +155,19 @@ function createPopupManager({
 
   function matchesResolved(evt, resolved) {
     if (!evt || !resolved || evt.isTest) return false;
-    if (resolved.type === 'water' && evt.type === 'water') return true;
-    if (resolved.reminderId && evt.reminderId === resolved.reminderId) return true;
+    if (!resolved.reminderId && resolved.type === 'water' && evt.type === 'water') return true;
+    if (resolved.reminderId && evt.reminderId === resolved.reminderId) {
+      return !resolved.slotKey || evt.slotKey === resolved.slotKey;
+    }
     return false;
   }
 
   function handleResolved(resolved) {
-    if (!resolved || resolvingSelf) return;
+    if (!resolved) return;
     for (let i = popupQueue.length - 1; i >= 0; i--) {
       if (matchesResolved(popupQueue[i], resolved)) popupQueue.splice(i, 1);
     }
-    if (currentPopupEvent && matchesResolved(currentPopupEvent, resolved)) {
+    if (!resolvingSelf && currentPopupEvent && matchesResolved(currentPopupEvent, resolved)) {
       advance();
     }
   }
@@ -195,7 +197,8 @@ function createPopupManager({
 
     ipcMain.handle('popup:action', async (_e, payload) => {
       const action = payload?.action;
-      const evt = payload?.event || currentPopupEvent;
+      if (resolvingSelf || popupAdvanceTimer) return { ok: false };
+      const evt = currentPopupEvent;
 
       if (action === 'dismiss') {
         advance();

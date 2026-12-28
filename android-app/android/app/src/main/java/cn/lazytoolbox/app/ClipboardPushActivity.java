@@ -72,12 +72,13 @@ public class ClipboardPushActivity extends Activity {
                 toastAndFinish("没有可同步的文字或图片");
                 return;
             }
+            String opId = java.util.UUID.randomUUID().toString();
             try {
-                PcHttpHelper.postTextClip(origin, text, "android-tile", false);
+                PcHttpHelper.postTextClip(origin, text, "android-tile", false, opId);
                 LazyPrefs.setLastSentSignature(this, "t:" + text.hashCode());
                 toastAndFinish("已发到电脑，直接 Ctrl+V");
             } catch (Exception e) {
-                LazyPrefs.enqueuePendingShare(this, text, false);
+                LazyPrefs.enqueuePendingShare(this, text, false, opId);
                 toastAndFinish("电脑离线，已暂存待同步");
             }
         }).start();

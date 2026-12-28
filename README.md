@@ -13,7 +13,7 @@ Windows 11 + 安卓跨端本地效率工具箱。**纯本地、零广告、无�
 - **喝水提醒**：按间隔自动提醒，可设每日目标杯数。
 - **到期 / 续费提醒**：支持每月固定日或一次性日期，提前 N 天预警。
 - **Windows**：右下角非抢焦点弹窗卡片，直接点按钮打卡，无需切回主窗口。
-- **Android 原生 `v1.1.0`**：基于 `AlarmManager` + `BootReceiver`，**锁屏、划掉后台、重启手机、电脑关机都准点响**，通知栏直接点「已吃药 / 喝水 +1 / 10 分钟后」，并提供 **4×2 桌面小组件**（一键喝水 +1、吃药打卡、复制/推送最新剪贴板）。
+- **Android 原生客户端**：基于 `AlarmManager` + `BootReceiver`，**锁屏、划掉后台、重启手机、电脑关机都准点响**，通知栏直接点「已吃药 / 喝水 +1 / 10 分钟后」，并提供 **4×2 桌面小组件**（一键喝水 +1、吃药打卡、复制/推送最新剪贴板）。
 
 ### 2. 跨端无感剪贴板 & 手机最近文件归集
 - 电脑 `Ctrl+C`（文字/图片）自动同步到手机剪贴板；手机端支持系统分享「发到电脑」「在电脑直接打开」、下拉快捷开关「传剪贴板」。
@@ -57,8 +57,8 @@ Windows 11 + 安卓跨端本地效率工具箱。**纯本地、零广告、无�
 ## 下载与使用
 
 前往本仓库的 [Releases](../../releases) 页面下载最新版本：
-- **Windows**：下载 `LazyToolbox-Windows-1.1.0-portable.zip`，解压后双击 `懒人工具箱.exe`（便携绿色版，所有数据保存在同目录 `data/` 下）。
-- **Android**：在电脑端点击左下角「手机扫码连接」直接扫码安装，或直接下载 `LazyToolbox-Android-1.1.0.apk`。
+- **Windows**：下载 `LazyToolbox-Windows-1.1.1-portable.zip`，解压后双击 `懒人工具箱.exe`（便携绿色版，所有数据保存在同目录 `data/` 下）。
+- **Android**：在电脑端点击左下角「手机扫码连接」直接扫码安装，或直接下载 `LazyToolbox-Android-1.1.1.apk`。
 
 首次在安卓端连接电脑时，确保手机和电脑连同一个家里 Wi-Fi，输入电脑局域网地址（例如 `http://192.168.1.100:3838`）或点击「自动搜索局域网电脑」即可完成配对。
 
@@ -107,7 +107,7 @@ npm run build
 node scripts/build-windows.mjs
 
 # 打包 Android APK（需提前配置 JAVA_HOME 与 ANDROID_HOME，或通过 -Toolchain 指定）
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-android.ps1 -VersionCode 2 -VersionName 1.1.0
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-android.ps1 -VersionCode 3 -VersionName 1.1.1
 ```
 
 ## License

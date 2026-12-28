@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import multer from 'multer';
+import { validId } from '../protocol.mjs';
 import {
   cleanupExpiredClips,
   createId,
@@ -47,7 +48,7 @@ export function registerClipRoutes(app, ctx) {
     onClipAdded,
     onOpenOnPc,
     saveTextClip,
-    trimClipsStore,
+    insertClip,
   } = ctx;
 
   const storage = multer.diskStorage({
@@ -71,13 +72,28 @@ export function registerClipRoutes(app, ctx) {
     res.json({ clips: db.clips });
   });
 
+  function lookupClipOp(req) {
+    const opId = req.body?.opId;
+    if (!validId(opId)) return null;
+    const db = readDb();
+    const existing = db.clips.find((clip) => clip.opId === opId);
+    if (existing) return { existing, deleted: false };
+    if (db.appliedClipOps && Object.hasOwn(db.appliedClipOps, opId)) {
+      return { existing: null, deleted: true };
+    }
+    return null;
+  }
+
   app.post('/api/clips/text', (req, res) => {
+    const prev = lookupClipOp(req);
+    if (prev) return res.json({ clip: prev.existing, deduplicated: true, deleted: prev.deleted });
     const text = String(req.body?.text || '').trim();
     if (!text) return res.status(400).json({ error: '内容不能为空' });
 
     const source = String(req.body?.source || 'manual');
     const openOnPc = Boolean(req.body?.openOnPc);
     const { clip, deduplicated } = saveTextClip(text, {
+      opId: validId(req.body?.opId) ? req.body.opId : undefined,
       pinned: Boolean(req.body?.pinned),
       source,
       deduplicateHead: source === 'pc-auto' || source === 'android-auto',
@@ -102,18 +118,23 @@ export function registerClipRoutes(app, ctx) {
   app.post('/api/clips/upload', upload.single('file'), (req, res) => {
     if (!req.file) return res.status(400).json({ error: '未收到文件' });
 
+    const prev = lookupClipOp(req);
+    if (prev) {
+      removeStoredFile(req.file.filename);
+      return res.json({ clip: prev.existing, deduplicated: true, deleted: prev.deleted });
+    }
     const db = readDb();
     const expireDays = Number(db.settings.autoExpireDays) || 7;
     const now = Date.now();
     const source = String(req.body?.source || 'manual');
     const originalName = fixLatin1Filename(req.file.originalname || req.file.filename);
     const mime = req.file.mimetype || 'application/octet-stream';
-    const isImage =
-      mime.startsWith('image/') ||
-      /\.(png|jpe?g|webp|gif|bmp|svg|heic|avif)$/i.test(originalName);
+    const isImage = /^image\/(png|jpeg|gif|webp|bmp|avif|heic|heif)$/i.test(mime) ||
+      /\.(png|jpe?g|webp|gif|bmp|heic|heif|avif)$/i.test(originalName);
 
     const clip = {
       id: createId('clip'),
+      opId: validId(req.body?.opId) ? req.body.opId : undefined,
       kind: isImage ? 'image' : 'file',
       text: String(req.body?.caption || '').trim(),
       fileName: originalName,
@@ -126,10 +147,7 @@ export function registerClipRoutes(app, ctx) {
       source,
     };
 
-    mutateDb((store) => {
-      store.clips.unshift(clip);
-      trimClipsStore(store);
-    });
+    insertClip(clip);
 
     broadcast('clips:changed', { at: now });
     broadcast('clip:created', { clip, source });
@@ -142,7 +160,7 @@ export function registerClipRoutes(app, ctx) {
     let updated = null;
     mutateDb((db) => {
       const clip = db.clips.find((c) => c.id === id);
-      if (!clip) return;
+      if (!clip) return false;
       if (req.body?.pinned !== undefined) {
         clip.pinned = Boolean(req.body.pinned);
       }
@@ -162,11 +180,10 @@ export function registerClipRoutes(app, ctx) {
     let removed = null;
     mutateDb((db) => {
       const idx = db.clips.findIndex((c) => c.id === id);
-      if (idx === -1) return;
+      if (idx === -1) return false;
       [removed] = db.clips.splice(idx, 1);
     });
     if (!removed) return res.status(404).json({ error: '条目不存在' });
-    if (removed.storedName) removeStoredFile(removed.storedName);
     broadcast('clips:changed', { at: Date.now() });
     res.json({ ok: true });
   });
@@ -179,10 +196,10 @@ export function registerClipRoutes(app, ctx) {
         if (c.pinned) {
           keep.push(c);
         } else {
-          if (c.storedName) removeStoredFile(c.storedName);
           deleted += 1;
         }
       }
+      if (!deleted) return false;
       db.clips = keep;
     });
     broadcast('clips:changed', { at: Date.now() });
@@ -192,17 +209,18 @@ export function registerClipRoutes(app, ctx) {
   app.get('/uploads/:storedName', (req, res) => {
     const safeName = path.basename(req.params.storedName);
     const fullPath = path.join(getUploadsDir(), safeName);
-    if (!fs.existsSync(fullPath)) return res.status(404).send('文件不存在或已过期');
+    if (safeName !== req.params.storedName || !fs.existsSync(fullPath)) return res.status(404).send('文件不存在或已过期');
 
     const db = readDb();
     const clip = db.clips.find((c) => c.storedName === safeName);
     const displayName = clip?.fileName || safeName;
     const encodedName = encodeURIComponent(displayName);
-    const forceDownload = req.query.download === '1';
-
-    if (clip?.mimeType) {
-      res.setHeader('Content-Type', clip.mimeType);
-    }
+    if (!clip) return res.sendStatus(404);
+    const mime = String(clip.mimeType || '').toLowerCase();
+    const preview = !/\.(svgz?|html?|xhtml|xml|mht|js|css)$/i.test(displayName) && /^(?:image\/(?:png|jpeg|gif|webp|bmp|avif|heic|heif)|audio\/(?:mpeg|wav|ogg|mp4|webm)|video\/(?:mp4|webm|quicktime|ogg)|application\/pdf|text\/plain)$/.test(mime);
+    const forceDownload = req.query.download === '1' || !preview;
+    res.setHeader('Content-Type', preview ? mime : 'application/octet-stream');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
     res.setHeader(
       'Content-Disposition',
       `${forceDownload ? 'attachment' : 'inline'}; filename*=UTF-8''${encodedName}`

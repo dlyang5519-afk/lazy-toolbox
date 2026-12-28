@@ -44,6 +44,7 @@ app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
+  return;
 }
 
 function getPortableDataDir() {
@@ -94,6 +95,18 @@ function showSimpleNotification(title, body, onClick) {
   }
 }
 
+function safeHttp(value) {
+  try {
+    const url = new URL(value);
+    if (['https:', 'http:'].includes(url.protocol) && !url.username && !url.password) return url;
+  } catch {}
+}
+
+function openWeb(value) {
+  const url = safeHttp(value);
+  if (url) shell.openExternal(url.href).catch(() => {});
+}
+
 function createWindow() {
   const isDark = nativeTheme.shouldUseDarkColors;
   mainWindow = new BrowserWindow({
@@ -121,14 +134,16 @@ function createWindow() {
     mainWindow.focus();
   });
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    if (url.startsWith(APP_URL)) return { action: 'allow' };
-    shell.openExternal(url).catch(() => {});
+    if (safeHttp(url)?.origin === APP_URL) return { action: 'allow', overrideBrowserWindowOptions: {
+      webPreferences: { sandbox: true, nodeIntegration: false, contextIsolation: true },
+    } };
+    openWeb(url);
     return { action: 'deny' };
   });
   mainWindow.webContents.on('will-navigate', (event, url) => {
-    if (url.startsWith(APP_URL)) return;
+    if (safeHttp(url)?.origin === APP_URL) return;
     event.preventDefault();
-    shell.openExternal(url).catch(() => {});
+    openWeb(url);
   });
   mainWindow.on('close', (event) => {
     if (!isQuitting) {
@@ -169,6 +184,7 @@ const pinImageManager = createPinImageManager({
   app,
   BrowserWindow,
   clipboard,
+  clipboardSync,
   ipcMain,
   nativeImage,
   screen,
@@ -226,9 +242,13 @@ const DROPPED_FILES_MIME = {
   '.wav': 'audio/wav',
 };
 const stagedDropTokens = new Map();
+const dropTickets = new Map();
 
 function pruneStagedDropTokens() {
   const now = Date.now();
+  for (const [key, entry] of dropTickets) {
+    if (now - entry.createdAt > 300_000) dropTickets.delete(key);
+  }
   for (const [key, entry] of stagedDropTokens.entries()) {
     if (now - entry.createdAt > 60_000) stagedDropTokens.delete(key);
   }
@@ -273,27 +293,18 @@ function registerDesktopIpc() {
     launcher?.open(tab === 'clipboard' ? 'clipboard' : tab === 'files' ? 'files' : 'launch');
     return true;
   });
-  ipcMain.handle('desktop:consume-dropped-files', (_e, token) => {
-    if (!token || !stagedDropTokens.has(token)) return [];
+  ipcMain.handle('desktop:consume-dropped-files', (event, token) => {
+    if (event.sender !== mainWindow?.webContents) return [];
     const entry = stagedDropTokens.get(token);
     stagedDropTokens.delete(token);
     if (!entry || Date.now() - entry.createdAt > 60_000) return [];
-    const files = [];
-    for (const filePath of entry.paths) {
-      try {
-        if (!fs.existsSync(filePath)) continue;
-        const data = fs.readFileSync(filePath);
-        const ext = path.extname(filePath).toLowerCase();
-        files.push({
-          name: path.basename(filePath),
-          mimeType: DROPPED_FILES_MIME[ext] || 'application/octet-stream',
-          data,
-        });
-      } catch {
-        // skip unreadable file
-      }
-    }
-    return files;
+    pruneStagedDropTokens();
+    return entry.paths.map(filePath => {
+      const ticket = crypto.randomUUID();
+      dropTickets.set(ticket, { filePath, createdAt: Date.now() });
+      return { name: path.basename(filePath), ticket,
+        mimeType: DROPPED_FILES_MIME[path.extname(filePath).toLowerCase()] || 'application/octet-stream' };
+    });
   });
   ipcMain.on('desktop:ignore-clipboard-text', (_e, text) => clipboardSync.ignoreNextText(text));
 }
@@ -323,6 +334,12 @@ app.whenReady().then(async () => {
 
     serverHandle = await mod.startServer({
       port: PORT,
+      takeDrop(ticket) {
+        pruneStagedDropTokens();
+        const entry = dropTickets.get(ticket);
+        dropTickets.delete(ticket);
+        return entry?.filePath;
+      },
       dataDir,
       distDir,
       apkPath: fs.existsSync(apkPath) ? apkPath : undefined,
@@ -338,11 +355,7 @@ app.whenReady().then(async () => {
         clipboardSync.handleExternalClipAdded(clip, meta);
         dockManager?.refresh({ newClipAt: Date.now() });
       },
-      onOpenOnPc: (url) => {
-        if (/^https?:\/\//i.test(String(url || ''))) {
-          shell.openExternal(url).catch(() => {});
-        }
-      },
+      onOpenOnPc: openWeb,
       onSettingsChanged: (next) => {
         clipboardSync.setEnabled(next?.autoSyncClipboard);
         if (!hotkeyManager.matchesSettings(next)) {

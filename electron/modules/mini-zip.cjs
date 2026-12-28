@@ -1,5 +1,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
+const { Transform, Writable } = require('node:stream');
+const { pipeline } = require('node:stream/promises');
 const zlib = require('node:zlib');
 
 const MAX_FILES = 200;
@@ -15,8 +17,9 @@ for (let i = 0; i < 256; i++) {
   CRC_TABLE[i] = c >>> 0;
 }
 
-function crc32(buf) {
-  let crc = 0xffffffff;
+function crc32(buf, previous) {
+  if (zlib.crc32) return zlib.crc32(buf, previous);
+  let crc = previous ^ 0xffffffff;
   for (let i = 0; i < buf.length; i++) {
     crc = CRC_TABLE[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8);
   }
@@ -37,7 +40,7 @@ function toDosTimeDate(date) {
   return { dosTime, dosDate };
 }
 
-function collectEntries(inputPaths) {
+async function collectEntries(inputPaths) {
   const entries = [];
   const usedNames = new Set();
   let totalBytes = 0;
@@ -62,69 +65,86 @@ function collectEntries(inputPaths) {
     return finalName;
   }
 
-  function walk(fullPath, entryName) {
-    if (entries.length >= MAX_FILES || totalBytes >= MAX_TOTAL_BYTES) return;
-    let stat;
-    try {
-      stat = fs.statSync(fullPath);
-    } catch {
-      return;
-    }
+  async function walk(fullPath, entryName, depth = 0) {
+    const stat = await fs.promises.lstat(fullPath);
+    if (stat.isSymbolicLink()) return;
+    if (depth > 64) throw Error('目录层级过深');
     if (stat.isDirectory()) {
-      let children = [];
-      try {
-        children = fs.readdirSync(fullPath);
-      } catch {
-        return;
-      }
-      for (const child of children) {
-        if (entries.length >= MAX_FILES || totalBytes >= MAX_TOTAL_BYTES) break;
-        walk(path.join(fullPath, child), `${entryName}/${child}`);
+      const dir = await fs.promises.opendir(fullPath);
+      for await (const child of dir) {
+        await walk(path.join(fullPath, child.name), entryName + '/' + child.name, depth + 1);
       }
     } else if (stat.isFile()) {
-      if (totalBytes + stat.size > MAX_TOTAL_BYTES) return;
       totalBytes += stat.size;
-      entries.push({
-        fullPath,
-        name: uniqueEntryName(entryName),
-        mtime: stat.mtime,
-      });
+      if (entries.length >= MAX_FILES || totalBytes > MAX_TOTAL_BYTES) {
+        throw Error('最多打包 200 个文件，合计 500 MiB');
+      }
+      entries.push({ fullPath, name: uniqueEntryName(entryName), mtime: stat.mtime, size: stat.size });
     }
   }
 
   for (const rawPath of inputPaths || []) {
     if (typeof rawPath !== 'string' || !rawPath) continue;
     const baseName = path.basename(rawPath) || 'item';
-    walk(rawPath, baseName);
+    await walk(rawPath, baseName);
   }
   return entries;
 }
 
-/**
- * Creates a standard ZIP archive with UTF-8 flag bit 11 (0x0800) so Chinese
- * filenames extract properly in Windows Explorer, 7-Zip, macOS, and Android.
- */
-function createZipFromPaths(inputPaths, outputZipPath) {
-  const entries = collectEntries(inputPaths);
-  if (entries.length === 0) {
-    throw new Error('没有可打包的文件');
+// Only the central directory is buffered. Patch each local header after the
+// deflater finishes, so even ZIP readers without data descriptor support work.
+async function createZipFromPaths(inputPaths, outputZipPath) {
+  const entries = await collectEntries(inputPaths);
+  if (!entries.length) throw Error('没有可打包的文件');
+  await fs.promises.mkdir(path.dirname(outputZipPath), { recursive: true });
+  const file = await fs.promises.open(outputZipPath, 'wx');
+  try {
+    const size = await writeZip(entries, file);
+    await file.close();
+    return { fileCount: entries.length, size, path: outputZipPath };
+  } catch (err) {
+    await file.close().catch(() => {});
+    await fs.promises.unlink(outputZipPath).catch(() => {});
+    throw err;
   }
+}
 
-  fs.mkdirSync(path.dirname(outputZipPath), { recursive: true });
-
-  const localChunks = [];
+async function writeZip(entries, file) {
   const centralChunks = [];
   let offset = 0;
-
+  async function write(buf, position = offset) {
+    for (let n = 0; n < buf.length;) {
+      const { bytesWritten } = await file.write(buf, n, buf.length - n, position + n);
+      if (!bytesWritten) throw Error('无法写入 ZIP 文件');
+      n += bytesWritten;
+    }
+  }
   for (const entry of entries) {
-    const rawData = fs.readFileSync(entry.fullPath);
     const nameBuf = Buffer.from(entry.name, 'utf8');
-    const crc = crc32(rawData);
-    const deflated = zlib.deflateRawSync(rawData, { level: 6 });
-    const useStore = deflated.length >= rawData.length;
-    const method = useStore ? 0 : 8;
-    const payload = useStore ? rawData : deflated;
+    const method = 8;
     const { dosTime, dosDate } = toDosTimeDate(entry.mtime);
+    let crc = 0, size = 0;
+    const start = offset;
+    offset += 30 + nameBuf.length;
+    await pipeline(
+      fs.createReadStream(entry.fullPath),
+      new Transform({
+        transform(chunk, _encoding, cb) {
+          size += chunk.length;
+          if (size > entry.size) return cb(Error('打包期间源文件发生变化'));
+          crc = crc32(chunk, crc);
+          cb(null, chunk);
+        },
+      }),
+      zlib.createDeflateRaw({ level: 6 }),
+      new Writable({
+        write(chunk, _encoding, cb) {
+          write(chunk).then(() => { offset += chunk.length; cb(); }, cb);
+        },
+      })
+    );
+    if (size !== entry.size) throw Error('打包期间源文件发生变化');
+    const compressed = offset - start - 30 - nameBuf.length;
 
     // Local file header (30 bytes + filename)
     const lfh = Buffer.alloc(30);
@@ -135,12 +155,12 @@ function createZipFromPaths(inputPaths, outputZipPath) {
     lfh.writeUInt16LE(dosTime, 10);
     lfh.writeUInt16LE(dosDate, 12);
     lfh.writeUInt32LE(crc, 14);
-    lfh.writeUInt32LE(payload.length, 18);
-    lfh.writeUInt32LE(rawData.length, 22);
+    lfh.writeUInt32LE(compressed, 18);
+    lfh.writeUInt32LE(size, 22);
     lfh.writeUInt16LE(nameBuf.length, 26);
     lfh.writeUInt16LE(0, 28);         // extra length
 
-    localChunks.push(lfh, nameBuf, payload);
+    await write(Buffer.concat([lfh, nameBuf]), start);
 
     // Central directory header (46 bytes + filename)
     const cdh = Buffer.alloc(46);
@@ -152,18 +172,17 @@ function createZipFromPaths(inputPaths, outputZipPath) {
     cdh.writeUInt16LE(dosTime, 12);
     cdh.writeUInt16LE(dosDate, 14);
     cdh.writeUInt32LE(crc, 16);
-    cdh.writeUInt32LE(payload.length, 20);
-    cdh.writeUInt32LE(rawData.length, 24);
+    cdh.writeUInt32LE(compressed, 20);
+    cdh.writeUInt32LE(size, 24);
     cdh.writeUInt16LE(nameBuf.length, 28);
     cdh.writeUInt16LE(0, 30);         // extra length
     cdh.writeUInt16LE(0, 32);         // comment length
     cdh.writeUInt16LE(0, 34);         // disk number
     cdh.writeUInt16LE(0, 36);         // internal attrs
     cdh.writeUInt32LE(0, 38);         // external attrs
-    cdh.writeUInt32LE(offset, 42);    // local header offset
+    cdh.writeUInt32LE(start, 42);    // local header offset
 
     centralChunks.push(cdh, nameBuf);
-    offset += lfh.length + nameBuf.length + payload.length;
   }
 
   const centralBuf = Buffer.concat(centralChunks);
@@ -177,13 +196,9 @@ function createZipFromPaths(inputPaths, outputZipPath) {
   eocd.writeUInt32LE(offset, 16);
   eocd.writeUInt16LE(0, 20);
 
-  const outBuf = Buffer.concat([...localChunks, centralBuf, eocd]);
-  fs.writeFileSync(outputZipPath, outBuf);
-  return {
-    fileCount: entries.length,
-    size: outBuf.length,
-    path: outputZipPath,
-  };
+  const directory = Buffer.concat([centralBuf, eocd]);
+  await write(directory);
+  return offset + directory.length;
 }
 
 module.exports = { createZipFromPaths };

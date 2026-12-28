@@ -524,7 +524,7 @@ export function MediaExtractView({
             </button>
           ) : (
             <div className="space-y-3">
-              <video
+              <video crossOrigin="anonymous"
                 src={gifVideoUrl}
                 controls
                 className="w-full max-h-60 rounded-xl bg-black"
@@ -625,13 +625,13 @@ export function MediaExtractView({
                 )}
               </div>
               {entry.status === 'done' && entry.mediaUrl && entry.kind === 'audio' && (
-                <audio controls src={entry.mediaUrl} className="w-full h-9" preload="metadata" />
+                <audio crossOrigin="anonymous" controls src={entry.mediaUrl} className="w-full h-9" preload="metadata" />
               )}
               {entry.status === 'done' && entry.mediaUrl && entry.kind === 'video' && (
-                <video controls src={entry.mediaUrl} className="w-full max-h-60 rounded-lg bg-black" preload="metadata" />
+                <video crossOrigin="anonymous" controls src={entry.mediaUrl} className="w-full max-h-60 rounded-lg bg-black" preload="metadata" />
               )}
               {entry.status === 'done' && entry.mediaUrl && entry.kind === 'gif' && (
-                <img src={entry.mediaUrl} alt={entry.fileName} className="max-h-48 rounded-lg border" style={{ borderColor: 'var(--border-hairline)' }} />
+                <img crossOrigin="anonymous" src={entry.mediaUrl} alt={entry.fileName} className="max-h-48 rounded-lg border" style={{ borderColor: 'var(--border-hairline)' }} />
               )}
             </div>
           ))}

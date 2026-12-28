@@ -22,7 +22,10 @@ public class ReminderAlarmReceiver extends BroadcastReceiver {
         int notifId = intent.getIntExtra("notifId", ReminderAlarmScheduler.stableCode(String.valueOf(reminderId)));
         boolean isTest = intent.getBooleanExtra("isTest", false);
 
-        showReminderNotification(context, notifId, reminderId, type, title, note, slotKey, isTest);
+        if (isTest || ReminderAlarmScheduler.delivered(context, notifId, reminderId, slotKey, intent.getLongExtra("triggerAt", 0))) {
+            try { showReminderNotification(context, notifId, reminderId, type, title, note, slotKey, isTest); }
+            catch (SecurityException ignored) { /* notification permission revoked */ }
+        }
 
         if (!isTest) {
             ReminderAlarmScheduler.rescheduleAll(context);
@@ -94,7 +97,13 @@ public class ReminderAlarmReceiver extends BroadcastReceiver {
 
         String doneLabel = "water".equals(safeType) ? "喝水 +1" : "bill".equals(safeType) ? "已处理" : "已吃药";
 
+        android.os.Bundle metadata = new android.os.Bundle();
+        metadata.putString("lazyId", reminderId);
+        metadata.putString("lazySlot", slotKey);
+        metadata.putString("lazyType", safeType);
+        metadata.putBoolean("lazyTest", isTest);
         NotificationCompat.Builder builder = new NotificationCompat.Builder(ctx, CHANNEL_ID)
+            .addExtras(metadata)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle(safeTitle)
             .setContentText(safeBody)

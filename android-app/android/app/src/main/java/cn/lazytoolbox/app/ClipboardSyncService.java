@@ -38,7 +38,8 @@ public class ClipboardSyncService extends Service {
 
     private volatile boolean stopped = false;
     private Thread workerThread;
-    private HttpURLConnection activeConn;
+    private volatile HttpURLConnection activeConn;
+    private volatile String activeOrigin = "";
     private Handler mainHandler;
 
     public static void startIfEnabled(Context ctx) {
@@ -75,6 +76,11 @@ public class ClipboardSyncService extends Service {
             stopSelf();
             return START_NOT_STICKY;
         }
+        HttpURLConnection connection = activeConn;
+        if (running && connection != null) {
+            if (activeOrigin.equals(LazyPrefs.getPcOrigin(this))) return START_STICKY;
+            connection.disconnect();
+        }
         Notification notif = buildNotification("正在连接电脑…");
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -96,11 +102,17 @@ public class ClipboardSyncService extends Service {
     }
 
     @Override
+    public void onTimeout(int startId, int fgsType) {
+        stopSelf();
+    }
+
+    @Override
     public void onDestroy() {
         stopped = true;
         running = false;
         try {
-            if (activeConn != null) activeConn.disconnect();
+            HttpURLConnection connection = activeConn;
+            if (connection != null) connection.disconnect();
         } catch (Exception ignored) {
         }
         if (workerThread != null) {
@@ -176,6 +188,8 @@ public class ClipboardSyncService extends Service {
             try {
                 URL url = new URL(origin + "/api/events");
                 HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+                conn.setInstanceFollowRedirects(false);
+                activeOrigin = origin;
                 activeConn = conn;
                 conn.setConnectTimeout(4500);
                 conn.setReadTimeout(45000);
@@ -201,8 +215,17 @@ public class ClipboardSyncService extends Service {
                         } else if (line.startsWith("data:")) {
                             dataBuf.append(line.substring(5).trim());
                         } else if (line.isEmpty()) {
-                            if ("clip:created".equals(currentEvent) && dataBuf.length() > 0) {
+                            if ("connected".equals(currentEvent) || "reminders:changed".equals(currentEvent)) {
+                                PcHttpHelper.syncReminders(this, origin);
+                                if ("connected".equals(currentEvent)) {
+                                    try { PcHttpHelper.flushPendingShares(this, origin); } catch (Exception ignored) {}
+                                }
+                            } else if ("clip:created".equals(currentEvent) && dataBuf.length() > 0) {
                                 handleClipCreated(origin, dataBuf.toString());
+                            } else if ("reminder:due".equals(currentEvent) && dataBuf.length() > 0) {
+                                try {
+                                    ReminderAlarmScheduler.dueFromPc(this, new JSONObject(dataBuf.toString()));
+                                } catch (Exception ignored) {}
                             } else if ("reminder:resolved".equals(currentEvent) && dataBuf.length() > 0) {
                                 handleReminderResolved(dataBuf.toString());
                             }
@@ -214,7 +237,7 @@ public class ClipboardSyncService extends Service {
             } catch (Exception ignored) {
                 failCount++;
                 updateStatus("等待电脑上线…");
-                if (failCount >= 2) {
+                if (failCount >= 2 && origin.equals(LazyPrefs.getPcOrigin(this))) {
                     String discovered = discoverViaMdns(this, 3500);
                     if (discovered != null && !discovered.equals(origin)) {
                         LazyPrefs.setPcOrigin(this, discovered);
@@ -271,12 +294,12 @@ public class ClipboardSyncService extends Service {
                 String mimeType = clip.optString("mimeType", "image/png");
                 if (storedName.isEmpty() || size > 15L * 1024L * 1024L) return;
 
-                LazyPrefs.setLastSyncedClipId(this, id);
                 File syncDir = new File(getCacheDir(), "clip_sync");
-                if (!syncDir.exists()) syncDir.mkdirs();
+                CacheFiles.prepare(syncDir);
                 File dst = new File(syncDir, new File(storedName).getName());
                 String url = origin + "/uploads/" + URLEncoder.encode(storedName, "UTF-8").replace("+", "%20");
                 PcHttpHelper.downloadToFile(url, dst);
+                LazyPrefs.setLastSyncedClipId(this, id);
 
                 mainHandler.post(() -> {
                     try {
@@ -300,14 +323,8 @@ public class ClipboardSyncService extends Service {
     private void handleReminderResolved(String jsonStr) {
         try {
             JSONObject obj = new JSONObject(jsonStr);
-            String reminderId = obj.optString("reminderId", "");
-            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-            if (nm != null && !reminderId.isEmpty()) {
-                nm.cancel(ReminderAlarmScheduler.stableCode(reminderId + "|water"));
-                nm.cancel(ReminderAlarmScheduler.stableCode(reminderId + "|bill"));
-                nm.cancel(ReminderAlarmScheduler.stableCode(reminderId + "|snooze"));
-            }
-            LazyWidgetProvider.refreshAll(this);
+            ReminderAlarmScheduler.cancelResolved(this, obj.optString("reminderId"),
+                obj.optString("type"), obj.optString("slotKey"));
         } catch (Exception ignored) {
         }
     }
@@ -355,7 +372,7 @@ public class ClipboardSyncService extends Service {
                                 public void onServiceResolved(NsdServiceInfo info) {
                                     InetAddress host = info.getHost();
                                     int port = info.getPort();
-                                    if (host != null && port > 0) {
+                                    if (host != null && host.isSiteLocalAddress() && port > 0) {
                                         String ip = host.getHostAddress();
                                         if (ip != null && !ip.isEmpty() && !ip.contains(":")) {
                                             foundUrl.compareAndSet(null, "http://" + ip + ":" + port);

@@ -362,13 +362,17 @@ export function ClipboardView({
             </button>
           </div>
 
+          <label className="fluent-btn fluent-btn-secondary cursor-pointer text-[13px]">
+            从系统文件选择器发送文档或安装包
+            <input type="file" multiple className="hidden" onChange={handleFileChange} />
+          </label>
           {!phoneHasPerm && (
             <div
               className="fluent-card p-3.5 flex items-center justify-between gap-3"
               style={{ backgroundColor: 'var(--warn-soft)', borderColor: 'transparent' }}
             >
               <span className="text-[13px]" style={{ color: 'var(--warn)' }}>
-                需要文件读取权限，才能帮你归集微信/截图/下载的文件
+                授权后可列出最近的照片和视频。其他文件可从上方选择。
               </span>
               <button
                 type="button"
@@ -706,7 +710,7 @@ export function ClipboardView({
                       className="rounded-lg overflow-hidden border cursor-pointer shrink-0 w-full sm:w-44 h-36 sm:h-28 flex items-center justify-center"
                       style={{ backgroundColor: 'var(--bg-subtle)', borderColor: 'var(--border-hairline)' }}
                     >
-                      <img src={fileUrl} alt={clip.fileName || '图片'} className="w-full h-full object-cover" loading="lazy" />
+                      <img crossOrigin="anonymous" src={fileUrl} alt={clip.fileName || '图片'} className="w-full h-full object-cover" loading="lazy" />
                     </button>
                     <div className="flex-1 min-w-0 space-y-2">
                       <div className="text-[13.5px] font-medium truncate" style={{ color: 'var(--text-primary)' }}>

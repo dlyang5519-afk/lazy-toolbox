@@ -109,7 +109,7 @@ public class LazyWidgetProvider extends AppWidgetProvider {
         }
 
         String clipText = LazyPrefs.getLastClipText(ctx);
-        rv.setTextViewText(R.id.widget_clip_text, clipText.isEmpty() ? "暂无最新剪贴板" : clipText);
+        rv.setTextViewText(R.id.widget_clip_text, clipText.isEmpty() ? "暂无最新剪贴板" : clipText.substring(0, Math.min(200, clipText.length())));
 
         // Open main app when tapping card header
         Intent openMain = new Intent(ctx, MainActivity.class);

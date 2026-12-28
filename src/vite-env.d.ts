@@ -23,7 +23,7 @@ interface Window {
     onReceiveFiles?: (cb: (payload: { target: 'compress' | 'media'; token: string }) => void) => () => void;
     consumeDroppedFiles?: (
       token: string
-    ) => Promise<Array<{ name: string; mimeType: string; data: Uint8Array }>>;
+    ) => Promise<Array<{ name: string; mimeType: string; ticket: string }>>;
     pasteClipboardToFile?: () => Promise<{ ok: boolean; path?: string; fileName?: string; dirLabel?: string; empty?: boolean }>;
     pinClipboardImage?: (clipId?: string) => Promise<{ ok: boolean; error?: string }>;
     ignoreNextClipboardText?: (text: string) => void;

@@ -11,6 +11,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class ReminderActionReceiver extends BroadcastReceiver {
     public static final String ACTION_COMPLETE = "cn.lazytoolbox.app.ACTION_COMPLETE";
@@ -20,6 +21,9 @@ public class ReminderActionReceiver extends BroadcastReceiver {
     public static final String ACTION_WIDGET_COPY_CLIP = "cn.lazytoolbox.app.ACTION_WIDGET_COPY_CLIP";
 
     private static final ExecutorService EXECUTOR = Executors.newSingleThreadExecutor();
+
+    private static final AtomicBoolean UPLOADING = new AtomicBoolean();
+    private static final AtomicBoolean RETRY = new AtomicBoolean();
 
     @Override
     public void onReceive(Context context, Intent intent) {
@@ -59,128 +63,73 @@ public class ReminderActionReceiver extends BroadcastReceiver {
         String reminderId = intent.getStringExtra("reminderId");
         String type = intent.getStringExtra("type");
         String slotKey = intent.getStringExtra("slotKey");
-        String title = intent.getStringExtra("title");
-        String note = intent.getStringExtra("note");
-        String todayKey = ReminderAlarmScheduler.getTodayKey();
-        long now = System.currentTimeMillis();
-
-        if (ACTION_SNOOZE.equals(action)) {
-            ReminderAlarmScheduler.scheduleSnooze(context, reminderId, slotKey, type, title, note, 10);
-            try {
-                JSONObject act = new JSONObject();
-                act.put("kind", "snooze");
-                act.put("reminderId", reminderId);
-                act.put("slotKey", slotKey);
-                act.put("minutes", 10);
-                act.put("ts", now);
-                LazyPrefs.enqueuePendingReminderAction(context, act);
-            } catch (Exception ignored) {
-            }
-            Toast.makeText(context, "10 分钟后再提醒你", Toast.LENGTH_SHORT).show();
-
-            final PendingResult pr = goAsync();
-            final String origin = LazyPrefs.getPcOrigin(context);
-            EXECUTOR.execute(() -> {
-                try {
-                    if (!origin.isEmpty() && reminderId != null && !reminderId.isEmpty()) {
-                        PcHttpHelper.postSnooze(origin, reminderId, 10, slotKey);
-                    }
-                } catch (Exception ignored) {
-                } finally {
-                    pr.finish();
-                }
-            });
-            return;
-        }
-
-        if (ACTION_WIDGET_WATER.equals(action) || (ACTION_COMPLETE.equals(action) && "water".equals(type))) {
-            int nextCount = incrementLocalWater(context, todayKey, 1);
+        boolean water = ACTION_WIDGET_WATER.equals(action) ||
+            (ACTION_COMPLETE.equals(action) && "water".equals(type));
+        boolean snooze = ACTION_SNOOZE.equals(action);
+        if (!water && (reminderId == null || slotKey == null)) return;
+        String today = ReminderAlarmScheduler.getTodayKey();
+        if (ACTION_WIDGET_MED.equals(action) && !slotKey.startsWith(today + "|")) {
             LazyWidgetProvider.refreshAll(context);
-            Toast.makeText(context, "喝水 +1（今日 " + nextCount + " 杯）", Toast.LENGTH_SHORT).show();
-            ReminderAlarmScheduler.rescheduleAll(context);
-
-            final PendingResult pr = goAsync();
-            final String origin = LazyPrefs.getPcOrigin(context);
-            EXECUTOR.execute(() -> {
-                try {
-                    if (!origin.isEmpty()) {
-                        PcHttpHelper.postWaterLog(origin, todayKey, 1);
-                    }
-                } catch (Exception ignored) {
-                } finally {
-                    pr.finish();
-                }
-            });
+            Toast.makeText(context, "日期已切换，请确认今天的时段", Toast.LENGTH_SHORT).show();
             return;
         }
-
-        if (ACTION_WIDGET_MED.equals(action) || ACTION_COMPLETE.equals(action)) {
-            if (reminderId != null && !reminderId.isEmpty() && slotKey != null && !slotKey.isEmpty()) {
-                markLocalCheckin(context, reminderId, slotKey, now);
-                LazyWidgetProvider.refreshAll(context);
-                ReminderAlarmScheduler.rescheduleAll(context);
-                Toast.makeText(context, "已打卡！", Toast.LENGTH_SHORT).show();
-
-                final PendingResult pr = goAsync();
-                final String origin = LazyPrefs.getPcOrigin(context);
-                EXECUTOR.execute(() -> {
-                    try {
-                        if (!origin.isEmpty()) {
-                            PcHttpHelper.postCheckin(origin, reminderId, slotKey);
-                        }
-                    } catch (Exception ignored) {
-                    } finally {
-                        pr.finish();
-                    }
-                });
-            }
-        }
-    }
-
-    private int incrementLocalWater(Context ctx, String dateKey, int delta) {
-        int next = delta;
+        long now = System.currentTimeMillis();
         try {
-            JSONObject logs = new JSONObject(LazyPrefs.getWaterLogsJson(ctx));
-            next = Math.max(0, logs.optInt(dateKey, 0) + delta);
-            logs.put(dateKey, next);
-            LazyPrefs.setWaterLogsJson(ctx, logs.toString());
-
-            JSONObject act = new JSONObject();
-            act.put("kind", "water");
-            act.put("dateKey", dateKey);
-            act.put("delta", delta);
-            act.put("ts", System.currentTimeMillis());
-            LazyPrefs.enqueuePendingReminderAction(ctx, act);
-        } catch (Exception ignored) {
-        }
-        return next;
-    }
-
-    private void markLocalCheckin(Context ctx, String reminderId, String slotKey, long ts) {
-        try {
-            JSONArray arr = new JSONArray(LazyPrefs.getRemindersJson(ctx));
-            for (int i = 0; i < arr.length(); i++) {
-                JSONObject r = arr.optJSONObject(i);
-                if (r != null && reminderId.equals(r.optString("id"))) {
-                    JSONObject checkins = r.optJSONObject("checkins");
-                    if (checkins == null) {
-                        checkins = new JSONObject();
-                        r.put("checkins", checkins);
-                    }
-                    checkins.put(slotKey, ts);
-                    r.put("snoozedUntil", JSONObject.NULL);
-                    break;
+            JSONObject op = new JSONObject().put("opId", java.util.UUID.randomUUID().toString())
+                .put("ts", now).put("kind", water ? "water" : snooze ? "snooze" : "checkin");
+            String message;
+            synchronized (LazyPrefs.class) {
+                JSONArray reminders = new JSONArray(LazyPrefs.getRemindersJson(context));
+                JSONObject logs = new JSONObject(LazyPrefs.getWaterLogsJson(context));
+                if (water) {
+                    int count = logs.optInt(today) + 1;
+                    logs.put(today, count);
+                    op.put("dateKey", today).put("delta", 1);
+                    message = "喝水 +1（今日 " + count + " 杯）";
+                } else {
+                    op.put("reminderId", reminderId).put("slotKey", slotKey);
+                    if (snooze) op.put("minutes", 10);
+                    message = snooze ? "10 分钟后再提醒你" : "已打卡！";
                 }
+                for (int i = 0; i < reminders.length(); i++) {
+                    JSONObject rem = reminders.getJSONObject(i);
+                    if (water) {
+                        if (!"water".equals(rem.optString("type"))) continue;
+                        rem.put("lastFiredAt", now).put("lastDrinkAt", now);
+                    } else {
+                        if (!reminderId.equals(rem.optString("id"))) continue;
+                        if (snooze) {
+                            rem.put("snoozedAt", now);
+                            AlarmSlots.set(rem, slotKey, now + 600_000L);
+                            continue;
+                        }
+                        JSONObject checks = rem.optJSONObject("checkins");
+                        if (checks == null) checks = new JSONObject();
+                        rem.put("checkins", checks.put(slotKey, now));
+                    }
+                    AlarmSlots.set(rem, slotKey, 0);
+                }
+                LazyPrefs.record(context, op, reminders, logs);
             }
-            LazyPrefs.setRemindersJson(ctx, arr.toString());
-
-            JSONObject act = new JSONObject();
-            act.put("kind", "checkin");
-            act.put("reminderId", reminderId);
-            act.put("slotKey", slotKey);
-            act.put("ts", ts);
-            LazyPrefs.enqueuePendingReminderAction(ctx, act);
-        } catch (Exception ignored) {
+            ReminderAlarmScheduler.cancelResolved(context, water ? null : reminderId, water ? "water" : type, slotKey);
+            LazyWidgetProvider.refreshAll(context);
+            ReminderAlarmScheduler.rescheduleAll(context);
+            Toast.makeText(context, message, Toast.LENGTH_SHORT).show();
+            RETRY.set(true);
+            if (!UPLOADING.compareAndSet(false, true)) return;
+            final PendingResult result = goAsync();
+            EXECUTOR.execute(() -> {
+                try {
+                    long start = android.os.SystemClock.elapsedRealtime();
+                    do {
+                        RETRY.set(false);
+                        PcHttpHelper.syncReminders(context, LazyPrefs.getPcOrigin(context));
+                    } while (RETRY.get() && android.os.SystemClock.elapsedRealtime() - start < 2000);
+                } catch (Exception ignored) { /* durable outbox will retry on reconnect */ }
+                finally { UPLOADING.set(false); result.finish(); }
+            });
+        } catch (Exception e) {
+            Toast.makeText(context, "记录失败，请打开应用重试", Toast.LENGTH_SHORT).show();
         }
     }
 }

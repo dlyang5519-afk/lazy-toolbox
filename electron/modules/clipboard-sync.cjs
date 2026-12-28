@@ -28,7 +28,7 @@ function cleanClipText(raw) {
       const dropKeys = [
         'utm_source', 'utm_medium', 'utm_campaign', 'utm_term', 'utm_content',
         'spm', 'spm_id_from', 'from', 'share_source', 'share_medium', 'share_plat',
-        'vd_source', 'buvid', 'mid', 'p', 'fbclid', 'gclid',
+        'vd_source', 'buvid', 'fbclid', 'gclid',
       ];
       for (const k of dropKeys) u.searchParams.delete(k);
       text = u.toString();
@@ -39,7 +39,18 @@ function cleanClipText(raw) {
   return text;
 }
 
-function createClipboardSync({ clipboard, nativeImage, getServerHandle, isQuitting }) {
+function windowsSequence() {
+  if (process.platform !== 'win32') return () => 0;
+  try {
+    return require('koffi').load('user32.dll').func('uint32_t __stdcall GetClipboardSequenceNumber()');
+  } catch { return () => 0; }
+}
+
+function createClipboardSync({ clipboard, nativeImage, getServerHandle, isQuitting, getSequence = windowsSequence() }) {
+  let sequence = 0;
+  const readSequence = () => {
+    try { return getSequence() || 0; } catch { return 0; }
+  };
   let timer = null;
   let lastObservedText = '';
   let lastObservedImgSig = '';
@@ -75,6 +86,8 @@ function createClipboardSync({ clipboard, nativeImage, getServerHandle, isQuitti
 
   function seedBaseline() {
     try {
+      sequence = readSequence();
+      if (sequence) return;
       const text = (clipboard.readText() || '').trim();
       lastObservedText = text;
       lastObservedImgSig = text ? '' : readCurrentImageSig();
@@ -89,15 +102,20 @@ function createClipboardSync({ clipboard, nativeImage, getServerHandle, isQuitti
     lastObservedText = val.trim();
     lastObservedImgSig = '';
     clipboard.writeText(val);
+    sequence = readSequence();
   }
 
   function writeImageFromPath(imgPath) {
     if (!imgPath || !fs.existsSync(imgPath)) return false;
-    const img = nativeImage.createFromPath(imgPath);
+    return writeImage(nativeImage.createFromPath(imgPath));
+  }
+
+  function writeImage(img) {
     if (img.isEmpty()) return false;
     lastObservedText = '';
     clipboard.writeImage(img);
-    lastObservedImgSig = readCurrentImageSig();
+    sequence = readSequence();
+    lastObservedImgSig = sequence ? '' : readCurrentImageSig();
     return true;
   }
 
@@ -110,12 +128,26 @@ function createClipboardSync({ clipboard, nativeImage, getServerHandle, isQuitti
   function start(initialEnabled) {
     stop();
     enabled = initialEnabled !== false;
-    seedBaseline();
+    if (enabled) seedBaseline();
     timer = setInterval(() => {
       try {
         const serverHandle = getServerHandle();
         if (!enabled || isQuitting() || !serverHandle) return;
+        const next = readSequence();
+        if (next && next === sequence) return;
         const text = (clipboard.readText() || '').trim();
+        if (next && !text) {
+          const image = clipboard.readImage();
+          if (image.isEmpty() && clipboard.availableFormats().some(f => /image|png|bitmap|dib/i.test(f))) return;
+          if (!image.isEmpty()) {
+            const png = image.toPNG();
+            if (png.length && png.length <= 15 * 1024 * 1024) serverHandle.ingestDesktopImage(png);
+          }
+          sequence = next;
+          lastObservedText = lastObservedImgSig = '';
+          return;
+        }
+        sequence = next;
         if (text) {
           if (text !== lastObservedText) {
             lastObservedText = text;
@@ -181,6 +213,7 @@ function createClipboardSync({ clipboard, nativeImage, getServerHandle, isQuitti
     ignoreNextText,
     writeText,
     writeImageFromPath,
+    writeImage,
     handleExternalClipAdded,
     cleanClipText,
   };

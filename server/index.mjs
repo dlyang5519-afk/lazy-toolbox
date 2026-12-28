@@ -1,3 +1,6 @@
+import { normalizeSettings, normalizeDockSettings, DEFAULT_DOCK_SETTINGS } from './defaults.mjs';
+import { reminderService } from './reminder-service.mjs';
+import { localAccess } from './access.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -11,7 +14,6 @@ import {
   getUploadsDir,
   initStore,
   mutateDb,
-  normalizeDockSettings,
   readDb,
   removeStoredFile,
 } from './store.mjs';
@@ -36,7 +38,7 @@ const ROUTE_MODULES = [
 ];
 
 export async function startServer(options = {}) {
-  const PORT = Number(options.port ?? process.env.PORT) || 3838;
+  let PORT = options.port === 0 ? 0 : Number(options.port ?? process.env.PORT) || 3838;
   const DIST_DIR = options.distDir ? path.resolve(options.distDir) : path.join(ROOT_DIR, 'dist');
   const notifyDesktop =
     typeof options.onNativeNotify === 'function' ? options.onNativeNotify : sendWindowsToast;
@@ -54,14 +56,26 @@ export async function startServer(options = {}) {
     return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
   }
 
-  function trimClipsStore(store) {
-    if (store.clips.length > 300) {
-      for (let i = store.clips.length - 1; i >= 0 && store.clips.length > 300; i--) {
-        if (!store.clips[i].pinned) {
-          const [removed] = store.clips.splice(i, 1);
-          if (removed.storedName) removeStoredFile(removed.storedName);
+  function insertClip(clip) {
+    try {
+      mutateDb(store => {
+        if (clip.opId) {
+          store.appliedClipOps ||= {};
+          store.appliedClipOps[clip.opId] = clip.createdAt || Date.now();
+          const entries = Object.entries(store.appliedClipOps);
+          if (entries.length > 600) {
+            entries.sort((a, b) => Number(b[1]) - Number(a[1]));
+            store.appliedClipOps = Object.fromEntries(entries.slice(0, 500));
+          }
         }
-      }
+        store.clips.unshift(clip);
+        for (let i = store.clips.length - 1; i > 0 && store.clips.length > 300; i--) {
+          if (!store.clips[i].pinned) store.clips.splice(i, 1);
+        }
+      });
+    } catch (error) {
+      removeStoredFile(clip.storedName);
+      throw error;
     }
   }
 
@@ -80,15 +94,8 @@ export async function startServer(options = {}) {
 
   const app = express();
 
-  // CORS so Capacitor Android offline shell (https://localhost) can talk to PC LAN server
-  app.use((req, res, next) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
-    if (req.method === 'OPTIONS') return res.sendStatus(204);
-    next();
-  });
-
+  app.disable('x-powered-by');
+  app.use(localAccess);
   app.use(express.json({ limit: '5mb' }));
 
   const sseClients = new Set();
@@ -126,7 +133,7 @@ export async function startServer(options = {}) {
     });
   });
 
-  function saveTextClip(text, { pinned = false, source = 'manual', deduplicateHead = false } = {}) {
+  function saveTextClip(text, { pinned = false, source = 'manual', deduplicateHead = false, opId } = {}) {
     const trimmed = String(text || '').trim();
     if (!trimmed) return { clip: null, deduplicated: false };
 
@@ -139,6 +146,7 @@ export async function startServer(options = {}) {
     const now = Date.now();
     const clip = {
       id: createId('clip'),
+      opId,
       kind: 'text',
       text: trimmed,
       fileName: null,
@@ -151,10 +159,7 @@ export async function startServer(options = {}) {
       source,
     };
 
-    mutateDb((store) => {
-      store.clips.unshift(clip);
-      trimClipsStore(store);
-    });
+    insertClip(clip);
 
     broadcast('clips:changed', { at: now });
     broadcast('clip:created', { clip, source });
@@ -189,10 +194,7 @@ export async function startServer(options = {}) {
       source: 'pc-auto',
     };
 
-    mutateDb((store) => {
-      store.clips.unshift(clip);
-      trimClipsStore(store);
-    });
+    insertClip(clip);
 
     broadcast('clips:changed', { at: now });
     broadcast('clip:created', { clip, source: 'pc-auto' });
@@ -224,11 +226,10 @@ export async function startServer(options = {}) {
   };
   const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.avif', '.heic', '.heif']);
 
-  function saveLocalFileClip(filePath, { source = 'pc-dock' } = {}) {
+  async function saveLocalFileClip(filePath, { source = 'pc-dock' } = {}) {
     if (!filePath || typeof filePath !== 'string') return null;
-    if (!fs.existsSync(filePath)) return null;
-    const stat = fs.statSync(filePath);
-    if (!stat.isFile()) return null;
+    const stat = await fs.promises.lstat(filePath).catch(() => null);
+    if (!stat?.isFile()) return null;
 
     ensureDirs();
     const fileName = path.basename(filePath);
@@ -236,7 +237,7 @@ export async function startServer(options = {}) {
     const safeExt = /^[.a-z0-9]{1,12}$/.test(ext) ? ext : '';
     const storedName = `${createId('f')}${safeExt}`;
     const targetPath = path.join(getUploadsDir(), storedName);
-    fs.copyFileSync(filePath, targetPath);
+    await fs.promises.copyFile(filePath, targetPath, fs.constants.COPYFILE_EXCL);
 
     const db = readDb();
     const expireDays = Number(db.settings.autoExpireDays) || 7;
@@ -256,10 +257,7 @@ export async function startServer(options = {}) {
       source,
     };
 
-    mutateDb((store) => {
-      store.clips.unshift(clip);
-      trimClipsStore(store);
-    });
+    insertClip(clip);
 
     broadcast('clips:changed', { at: now });
     broadcast('clip:created', { clip, source });
@@ -270,45 +268,17 @@ export async function startServer(options = {}) {
     const body = patch && typeof patch === 'object' ? patch : {};
     let updated = null;
     mutateDb((db) => {
-      db.settings = {
-        ...db.settings,
-        ...(body.autoExpireDays !== undefined
-          ? { autoExpireDays: Math.min(Math.max(Number(body.autoExpireDays) || 7, 1), 90) }
-          : {}),
-        ...(body.pcNativeToast !== undefined ? { pcNativeToast: Boolean(body.pcNativeToast) } : {}),
-        ...(body.autoSyncClipboard !== undefined
-          ? { autoSyncClipboard: Boolean(body.autoSyncClipboard) }
-          : {}),
-        ...(body.launcherHotkey !== undefined
-          ? { launcherHotkey: String(body.launcherHotkey || '').trim() }
-          : {}),
-        ...(body.clipboardHotkey !== undefined
-          ? { clipboardHotkey: String(body.clipboardHotkey || '').trim() }
-          : {}),
-        ...(body.pasteFileHotkey !== undefined
-          ? { pasteFileHotkey: String(body.pasteFileHotkey || '').trim() }
-          : {}),
-        ...(body.pinImageHotkey !== undefined
-          ? { pinImageHotkey: String(body.pinImageHotkey || '').trim() }
-          : {}),
-        ...(body.topmostHotkey !== undefined
-          ? { topmostHotkey: String(body.topmostHotkey || '').trim() }
-          : {}),
-        ...(body.dock && typeof body.dock === 'object'
-          ? { dock: normalizeDockSettings(body.dock, db.settings.dock) }
-          : {}),
-        ...(body.pushUrl !== undefined ? { pushUrl: String(body.pushUrl || '').trim() } : {}),
-        ...(body.pushType !== undefined ? { pushType: body.pushType } : {}),
-        ...(body.githubMirror !== undefined
-          ? { githubMirror: String(body.githubMirror || '').trim() }
-          : {}),
-        ...(body.useMirror !== undefined ? { useMirror: Boolean(body.useMirror) } : {}),
-      };
-      updated = db.settings;
+      updated = db.settings = normalizeSettings(body, db.settings);
     });
     broadcast('settings:changed', { settings: updated });
     onSettingsChanged?.(updated);
     return updated;
+  }
+
+  function desktopClips(clips) {
+    return clips.map(clip => clip.kind === 'image' && clip.storedName
+      ? { ...clip, thumbnail: pathToFileURL(path.join(getUploadsDir(), path.basename(clip.storedName))).href }
+      : clip);
   }
 
   function getDockSnapshot() {
@@ -328,86 +298,18 @@ export async function startServer(options = {}) {
     pendingMeds.sort((a, b) => String(a.time).localeCompare(String(b.time)));
     return {
       settings: db.settings,
-      clips: db.clips.slice(0, 6),
+      clips: desktopClips(db.clips.slice(0, 6)),
       waterToday: db.waterLogs?.[today] || 0,
       waterGoal: Number(waterRem?.dailyGoal) || 8,
       pendingMeds: pendingMeds.slice(0, 3),
     };
   }
 
-  function checkinReminderSlot(reminderId, slotKey) {
-    if (!reminderId || !slotKey) return null;
-    let resolvedType = null;
-    let updated = null;
-    mutateDb((db) => {
-      const rem = db.reminders.find((r) => r.id === reminderId);
-      if (!rem) return;
-      rem.checkins = rem.checkins || {};
-      rem.checkins[slotKey] = Date.now();
-      rem.snoozedUntil = null;
-      resolvedType = rem.type;
-      updated = rem;
-    });
-    if (!updated) return null;
-    const resolved = { reminderId, slotKey, type: resolvedType, at: Date.now() };
-    broadcast('reminders:changed', { at: resolved.at });
-    broadcast('reminder:resolved', resolved);
-    onReminderResolved?.(resolved);
-    return updated;
-  }
-
-  function logWaterQuick(delta = 1, dateKey = getLocalDateKey()) {
-    let count = 0;
-    mutateDb((db) => {
-      db.waterLogs = db.waterLogs || {};
-      const next = Math.max(0, (db.waterLogs[dateKey] || 0) + Number(delta));
-      db.waterLogs[dateKey] = next;
-      count = next;
-      if (delta > 0) {
-        for (const rem of db.reminders) {
-          if (rem.type === 'water') {
-            rem.lastFiredAt = Date.now();
-            rem.snoozedUntil = null;
-          }
-        }
-      }
-    });
-    broadcast('reminders:changed', { at: Date.now() });
-    if (delta > 0) {
-      const resolved = { type: 'water', at: Date.now() };
-      broadcast('reminder:resolved', resolved);
-      onReminderResolved?.(resolved);
-    }
-    return { date: dateKey, count };
-  }
-
-  function createQuickReminder({ title, targetDate, time }) {
-    const cleanTitle = String(title || '').trim() || '临时提醒';
-    const newReminder = {
-      id: createId('rem'),
-      type: 'bill',
-      title: cleanTitle,
-      note: '来自快启面板一句话提醒',
-      enabled: true,
-      cycle: 'once',
-      dayOfMonth: 1,
-      targetDate: String(targetDate || getLocalDateKey()),
-      remindDaysBefore: 0,
-      time: String(time || '12:00'),
-      checkins: {},
-      firedKeys: {},
-      snoozedUntil: null,
-      createdAt: Date.now(),
-    };
-    mutateDb((db) => {
-      db.reminders.push(newReminder);
-    });
-    broadcast('reminders:changed', { at: Date.now() });
-    return newReminder;
-  }
-
+  const reminders = reminderService({ broadcast, onReminderResolved });
+  const { checkinReminderSlot, logWaterQuick, createQuickReminder } = reminders;
   const ctx = {
-    PORT,
+    reminders,
+    get PORT() { return PORT; },
     options,
     broadcast,
     notifyDesktop,
@@ -416,7 +318,7 @@ export async function startServer(options = {}) {
     onOpenOnPc,
     onSettingsChanged,
     isLocalRequest,
-    trimClipsStore,
+    insertClip,
     saveTextClip,
     saveImageBufferClip,
     logWaterQuick,
@@ -424,7 +326,6 @@ export async function startServer(options = {}) {
     updateSettings,
     getDockSnapshot,
     checkinReminderSlot,
-    saveTextClip,
     saveLocalFileClip,
   };
 
@@ -447,20 +348,21 @@ export async function startServer(options = {}) {
   }
 
   const server = await new Promise((resolve, reject) => {
-    const s = app.listen(PORT, '0.0.0.0', () => resolve(s));
-    s.once('error', reject);
+    const s = app.listen(PORT, options.isolated ? '127.0.0.1' : '0.0.0.0', () => resolve(s));
+    s.once('error', err => { clearInterval(cleanupTimer); reject(err); });
   });
 
-  const net = await getNetworkSnapshot(PORT);
-  console.log(`\n  懒人工具箱已启动`);
-  console.log(`  电脑访问: http://localhost:${PORT}`);
-  console.log(`  手机扫码: ${net.selectedUrl}\n`);
-
-  const mdns = startMdnsBroadcaster({ port: PORT, getSelectedIp: () => net.selectedIp });
+  PORT = server.address().port;
+  let mdns;
+  if (!options.isolated) {
+    const net = await getNetworkSnapshot(PORT);
+    console.log(`懒人工具箱已启动 · http://localhost:${PORT} · ${net.selectedUrl}`);
+    mdns = startMdnsBroadcaster({ port: PORT, getSelectedIp: () => net.selectedIp });
+  }
   const stopScheduler = startScheduler({ broadcast, onNativeNotify: notifyDesktop });
 
   const db = readDb();
-  resolveSoftwareList(db.software, { force: false })
+  if (!options.isolated) resolveSoftwareList(db.software, { force: false })
     .then((software) => broadcast('software:updated', { software }))
     .catch(() => {});
 
@@ -468,8 +370,11 @@ export async function startServer(options = {}) {
     server,
     port: PORT,
     getLanUrl: async () => (await getNetworkSnapshot(PORT)).selectedUrl,
+    normalizeDockSettings,
+    DEFAULT_DOCK_SETTINGS,
     getSettings: () => readDb().settings,
     getClips: () => readDb().clips,
+    getDesktopClips: () => desktopClips(readDb().clips),
     getUploadsDir: () => getUploadsDir(),
     logWaterQuick,
     createQuickReminder,
@@ -496,7 +401,6 @@ export async function startServer(options = {}) {
         if (idx === -1) return;
         [removed] = store.clips.splice(idx, 1);
       });
-      if (removed?.storedName) removeStoredFile(removed.storedName);
       if (removed) broadcast('clips:changed', { at: Date.now() });
       return Boolean(removed);
     },
@@ -505,7 +409,7 @@ export async function startServer(options = {}) {
     stop: async () => {
       clearInterval(cleanupTimer);
       stopScheduler();
-      mdns.stop();
+      mdns?.stop();
       clearAllMediaTmp();
       for (const res of sseClients) {
         try {

@@ -97,7 +97,7 @@ export function FilePreviewModal({ clip, onClose }: FilePreviewModalProps) {
           style={{ backgroundColor: 'var(--bg-subtle)' }}
         >
           {previewType === 'image' && (
-            <img
+            <img crossOrigin="anonymous"
               src={previewUrl}
               alt={clip.fileName || '图片预览'}
               className="max-w-full max-h-[74vh] object-contain rounded-lg"
@@ -111,7 +111,7 @@ export function FilePreviewModal({ clip, onClose }: FilePreviewModalProps) {
             />
           )}
           {previewType === 'video' && (
-            <video
+            <video crossOrigin="anonymous"
               src={previewUrl}
               controls
               playsInline
@@ -120,7 +120,7 @@ export function FilePreviewModal({ clip, onClose }: FilePreviewModalProps) {
           )}
           {previewType === 'audio' && (
             <div className="p-8 w-full max-w-md flex flex-col items-center gap-4">
-              <audio src={previewUrl} controls className="w-full" />
+              <audio crossOrigin="anonymous" src={previewUrl} controls className="w-full" />
             </div>
           )}
           {previewType === 'text' && (

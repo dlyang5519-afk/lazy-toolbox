@@ -27,12 +27,14 @@ export interface Reminder {
   endTime?: string;
   dailyGoal?: number;
   lastFiredAt?: number | null;
+  lastDrinkAt?: number;
   // bill
   cycle?: 'monthly' | 'once';
   dayOfMonth?: number;
   targetDate?: string;
   remindDaysBefore?: number;
   time?: string;
+  snoozes?: Record<string, number>;
   snoozedUntil?: number | null;
   snoozeSlotKey?: string | null;
   createdAt: number;
@@ -175,6 +177,7 @@ export interface NetworkSnapshot {
 }
 
 export interface BootstrapPayload {
+  revision: number;
   reminders: Reminder[];
   waterLogs: Record<string, number>;
   clips: ClipItem[];

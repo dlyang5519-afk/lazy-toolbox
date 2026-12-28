@@ -7,7 +7,8 @@ import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
 const root = path.resolve(import.meta.dirname, '..');
-const apiBase = process.env.LAZYBOX_VERIFY_URL || 'http://127.0.0.1:3838';
+const apiBase = process.env.LAZYBOX_VERIFY_URL;
+if (!apiBase && process.env.LAZYBOX_SKIP_API !== '1') throw Error('请明确设置隔离的 LAZYBOX_VERIFY_URL');
 
 function log(ok, msg) {
   console.log(`${ok ? '✅' : '❌'} ${msg}`);
@@ -27,7 +28,7 @@ function log(ok, msg) {
     fs.writeFileSync(srcB, '# 打包测试\n第二行内容', 'utf8');
 
     const zipPath = path.join(tmpDir, '打包结果.zip');
-    const res = createZipFromPaths([srcA, sub], zipPath);
+    const res = await createZipFromPaths([srcA, sub], zipPath);
     assert.equal(res.fileCount, 2);
     assert.ok(fs.existsSync(zipPath) && res.size > 0);
 
@@ -35,9 +36,11 @@ function log(ok, msg) {
     execFileSync('powershell.exe', [
       '-NoProfile',
       '-NonInteractive',
-      '-Command',
-      `Expand-Archive -LiteralPath '${zipPath}' -DestinationPath '${unzipDir}' -Force`,
-    ]);
+      '-ExecutionPolicy', 'Bypass', '-Command',
+      'Expand-Archive -LiteralPath $env:LAZY_TEST_ZIP -DestinationPath $env:LAZY_TEST_OUT -Force',
+    ], { env: { ...process.env,
+      PSModulePath: path.join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/Modules'),
+      LAZY_TEST_ZIP: zipPath, LAZY_TEST_OUT: unzipDir } });
     assert.equal(fs.readFileSync(path.join(unzipDir, '测试文档.txt'), 'utf8'), '你好，懒人工具箱 v1.1.0！');
     assert.equal(fs.readFileSync(path.join(unzipDir, '子目录', '说明_中文.md'), 'utf8'), '# 打包测试\n第二行内容');
     log(true, 'mini-zip 中文文件名压缩与 Expand-Archive 解压校验通过');

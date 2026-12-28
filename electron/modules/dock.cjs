@@ -9,54 +9,6 @@ const MIN_H = 180;
 const MAX_H = 560;
 const MAX_SHELF_ITEMS = 30;
 
-const DEFAULT_DOCK = {
-  enabled: true,
-  edge: 'right',
-  yRatio: 0.42,
-  triggerMode: 'hover',
-  hideInFullscreen: true,
-  widgets: {
-    clipboard: true,
-    dropZone: true,
-    shelf: true,
-    windowControl: true,
-    quickActions: true,
-    quickCheckin: true,
-    keepAwake: false,
-  },
-};
-
-function mergeDockConfig(raw, fallback = DEFAULT_DOCK) {
-  const base = fallback && typeof fallback === 'object' ? fallback : DEFAULT_DOCK;
-  const src = raw && typeof raw === 'object' ? raw : {};
-  const bw = base.widgets && typeof base.widgets === 'object' ? base.widgets : DEFAULT_DOCK.widgets;
-  const sw = src.widgets && typeof src.widgets === 'object' ? src.widgets : {};
-  const rawRatio = Number(src.yRatio);
-  const ratio = Number.isFinite(rawRatio) ? rawRatio : Number(base.yRatio) || DEFAULT_DOCK.yRatio;
-  return {
-    enabled: src.enabled !== undefined ? Boolean(src.enabled) : base.enabled !== false,
-    edge: src.edge === 'left' || src.edge === 'right' ? src.edge : base.edge === 'left' ? 'left' : 'right',
-    yRatio: Math.min(0.88, Math.max(0.08, Number(ratio.toFixed(4)))),
-    triggerMode:
-      src.triggerMode === 'hover' || src.triggerMode === 'click'
-        ? src.triggerMode
-        : base.triggerMode === 'click'
-          ? 'click'
-          : 'hover',
-    hideInFullscreen:
-      src.hideInFullscreen !== undefined ? Boolean(src.hideInFullscreen) : base.hideInFullscreen !== false,
-    widgets: {
-      clipboard: sw.clipboard !== undefined ? Boolean(sw.clipboard) : bw.clipboard !== false,
-      dropZone: sw.dropZone !== undefined ? Boolean(sw.dropZone) : bw.dropZone !== false,
-      shelf: sw.shelf !== undefined ? Boolean(sw.shelf) : bw.shelf !== false,
-      windowControl: sw.windowControl !== undefined ? Boolean(sw.windowControl) : bw.windowControl !== false,
-      quickActions: sw.quickActions !== undefined ? Boolean(sw.quickActions) : bw.quickActions !== false,
-      quickCheckin: sw.quickCheckin !== undefined ? Boolean(sw.quickCheckin) : bw.quickCheckin !== false,
-      keepAwake: sw.keepAwake !== undefined ? Boolean(sw.keepAwake) : Boolean(bw.keepAwake),
-    },
-  };
-}
-
 function createDockManager({
   app,
   BrowserWindow,
@@ -80,6 +32,7 @@ function createDockManager({
   isQuitting,
   onStatusChanged,
 }) {
+  const { normalizeDockSettings: mergeDockConfig, DEFAULT_DOCK_SETTINGS: DEFAULT_DOCK } = getServerHandle();
   const { createZipFromPaths } = require('./mini-zip.cjs');
   const shelfStorePath = dataDir ? path.join(dataDir, 'shelf.json') : null;
   let shelfItems = [];
@@ -648,7 +601,7 @@ function createDockManager({
       pushState();
       return { keepAwake };
     });
-    ipcMain.handle('dock:drop-files', (_e, payload) => {
+    ipcMain.handle('dock:drop-files', async (_e, payload) => {
       const paths = Array.isArray(payload?.paths)
         ? payload.paths.filter((p) => typeof p === 'string' && p && fs.existsSync(p))
         : [];
@@ -675,7 +628,7 @@ function createDockManager({
       if (!serverHandle) return { ok: false, count: 0 };
       let count = 0;
       for (const p of paths) {
-        const clip = serverHandle.saveLocalFileClip(p, { source: 'pc-dock' });
+        const clip = await serverHandle.saveLocalFileClip(p, { source: 'pc-dock' });
         if (clip) count += 1;
       }
       if (count > 0) pushState();
@@ -724,7 +677,7 @@ function createDockManager({
         isDraggingOut = false;
       }
     });
-    ipcMain.handle('dock:shelf-zip', () => {
+    ipcMain.handle('dock:shelf-zip', async () => {
       const validPaths = shelfItems.map((it) => it.path).filter((p) => fs.existsSync(p));
       if (validPaths.length === 0) return { ok: false, error: '暂存架是空的' };
       try {
@@ -732,7 +685,7 @@ function createDockManager({
         const pad = (n) => String(n).padStart(2, '0');
         const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
         const outPath = path.join(app.getPath('desktop'), `暂存打包_${stamp}.zip`);
-        const res = createZipFromPaths(validPaths, outPath);
+        const res = await createZipFromPaths(validPaths, outPath);
         showSimpleNotification?.('暂存文件已打包', `${path.basename(outPath)}（${res.fileCount} 个文件）`, () =>
           shell.showItemInFolder(outPath)
         );
@@ -741,13 +694,13 @@ function createDockManager({
         return { ok: false, error: err?.message || '打包失败' };
       }
     });
-    ipcMain.handle('dock:shelf-send-phone', () => {
+    ipcMain.handle('dock:shelf-send-phone', async () => {
       const serverHandle = getServerHandle();
       if (!serverHandle) return { ok: false, count: 0 };
       let count = 0;
       for (const item of shelfItems) {
         if (!item.isDir && fs.existsSync(item.path)) {
-          const clip = serverHandle.saveLocalFileClip(item.path, { source: 'pc-shelf' });
+          const clip = await serverHandle.saveLocalFileClip(item.path, { source: 'pc-shelf' });
           if (clip) count += 1;
         }
       }

@@ -19,6 +19,7 @@ public final class LazyPrefs {
     private static final String KEY_REMINDERS_JSON = "reminders_json";
     private static final String KEY_WATER_LOGS_JSON = "water_logs_json";
     private static final String KEY_PENDING_REM_ACTIONS = "pending_reminder_actions_json";
+    private static final String KEY_SERVER_ACKED_IDS = "server_acked_ids_json";
     private static final String KEY_ALARM_CODES = "scheduled_alarm_codes";
     private static final String KEY_LAST_CLIP_TEXT = "last_clip_text";
 
@@ -41,7 +42,13 @@ public final class LazyPrefs {
     }
 
     public static void setPcOrigin(Context ctx, String origin) {
-        prefs(ctx).edit().putString(KEY_PC_ORIGIN, normalizeOrigin(origin)).apply();
+        String next = normalizeOrigin(origin);
+        if (!next.equals(getPcOrigin(ctx))) {
+            prefs(ctx).edit().putString(KEY_PC_ORIGIN, next)
+                .remove("server_revision")
+                .remove(KEY_SERVER_ACKED_IDS)
+                .apply();
+        }
     }
 
     public static boolean isBgSyncEnabled(Context ctx) {
@@ -97,53 +104,49 @@ public final class LazyPrefs {
         prefs(ctx).edit().putStringSet(KEY_SAVED_GALLERY_IDS, next).apply();
     }
 
-    public static synchronized void enqueuePendingShare(Context ctx, String text, boolean openOnPc) {
+    public static synchronized void enqueuePendingShare(Context ctx, String text, boolean openOnPc, String opId) {
         if (text == null || text.trim().isEmpty()) return;
         try {
             String raw = prefs(ctx).getString(KEY_PENDING_SHARES, "[]");
             JSONArray arr = new JSONArray(raw);
             JSONObject obj = new JSONObject();
+            obj.put("opId", opId);
             obj.put("text", text.trim());
             obj.put("openOnPc", openOnPc);
             obj.put("createdAt", System.currentTimeMillis());
             arr.put(obj);
-            // Keep at most last 50 queued text shares
-            while (arr.length() > 50) {
-                JSONArray trimmed = new JSONArray();
-                for (int i = 1; i < arr.length(); i++) {
-                    trimmed.put(arr.get(i));
-                }
-                arr = trimmed;
-            }
             prefs(ctx).edit().putString(KEY_PENDING_SHARES, arr.toString()).apply();
         } catch (Exception ignored) {
         }
     }
 
-    public static synchronized JSONArray consumePendingShares(Context ctx) {
-        String raw = prefs(ctx).getString(KEY_PENDING_SHARES, "[]");
-        prefs(ctx).edit().putString(KEY_PENDING_SHARES, "[]").apply();
+    public static synchronized JSONArray consumePendingShares(Context ctx, JSONArray acknowledged) {
         try {
-            return new JSONArray(raw);
-        } catch (Exception e) {
-            return new JSONArray();
-        }
+            Set<String> ids = new HashSet<>();
+            for (int i = 0; i < acknowledged.length(); i++) ids.add(acknowledged.getString(i));
+            JSONArray items = new JSONArray(prefs(ctx).getString(KEY_PENDING_SHARES, "[]"));
+            JSONArray next = new JSONArray();
+            boolean changed = false;
+            for (int i = 0; i < items.length(); i++) {
+                JSONObject item = items.getJSONObject(i);
+                if (!item.has("opId")) {
+                    item.put("opId", java.util.UUID.randomUUID().toString());
+                    changed = true;
+                }
+                if (ids.contains(item.getString("opId"))) changed = true;
+                else next.put(item);
+            }
+            if (changed) prefs(ctx).edit().putString(KEY_PENDING_SHARES, next.toString()).apply();
+            return next;
+        } catch (Exception e) { return new JSONArray(); }
     }
 
     public static String getRemindersJson(Context ctx) {
         return prefs(ctx).getString(KEY_REMINDERS_JSON, "[]");
     }
 
-    public static void setRemindersJson(Context ctx, String json) {
-        prefs(ctx).edit().putString(KEY_REMINDERS_JSON, json == null ? "[]" : json).apply();
-    }
-
     public static String getWaterLogsJson(Context ctx) {
         return prefs(ctx).getString(KEY_WATER_LOGS_JSON, "{}");
-    }
-
-    public static void setWaterLogsJson(Context ctx, String json) {
-        prefs(ctx).edit().putString(KEY_WATER_LOGS_JSON, json == null ? "{}" : json).apply();
     }
 
     public static Set<String> getScheduledAlarmCodes(Context ctx) {
@@ -161,35 +164,106 @@ public final class LazyPrefs {
 
     public static void setLastClipText(Context ctx, String text) {
         String trimmed = text == null ? "" : text.trim();
-        if (trimmed.length() > 200) trimmed = trimmed.substring(0, 200);
         prefs(ctx).edit().putString(KEY_LAST_CLIP_TEXT, trimmed).apply();
     }
 
-    public static synchronized void enqueuePendingReminderAction(Context ctx, JSONObject action) {
-        if (action == null) return;
+    // Retain actions until the WebView confirms a durable local handoff.
+    public static synchronized JSONArray pendingActions(Context ctx) {
         try {
-            String raw = prefs(ctx).getString(KEY_PENDING_REM_ACTIONS, "[]");
-            JSONArray arr = new JSONArray(raw);
-            arr.put(action);
-            while (arr.length() > 80) {
-                JSONArray trimmed = new JSONArray();
-                for (int i = 1; i < arr.length(); i++) {
-                    trimmed.put(arr.get(i));
+            JSONArray actions = new JSONArray(prefs(ctx).getString(KEY_PENDING_REM_ACTIONS, "[]"));
+            boolean migrated = false;
+            for (int i = 0; i < actions.length(); i++) {
+                JSONObject action = actions.getJSONObject(i);
+                if (action.has("opId")) continue;
+                action.put("opId", java.util.UUID.randomUUID().toString());
+                if ("water".equals(action.optString("kind"))) {
+                    // v1 may already have POSTed this delta before a crash.
+                    String date = action.optString("dateKey");
+                    action.put("legacyCount", new JSONObject(getWaterLogsJson(ctx)).optInt(date));
                 }
-                arr = trimmed;
+                migrated = true;
             }
-            prefs(ctx).edit().putString(KEY_PENDING_REM_ACTIONS, arr.toString()).apply();
-        } catch (Exception ignored) {
-        }
+            if (migrated) prefs(ctx).edit().putString(KEY_PENDING_REM_ACTIONS, actions.toString()).apply();
+            return actions;
+        } catch (Exception e) { return new JSONArray(); }
     }
 
-    public static synchronized JSONArray consumePendingReminderActions(Context ctx) {
-        String raw = prefs(ctx).getString(KEY_PENDING_REM_ACTIONS, "[]");
-        prefs(ctx).edit().putString(KEY_PENDING_REM_ACTIONS, "[]").apply();
+    static synchronized void record(Context ctx, JSONObject action, JSONArray reminders, JSONObject water) {
+        JSONArray pending = pendingActions(ctx).put(action);
+        prefs(ctx).edit().putString(KEY_PENDING_REM_ACTIONS, pending.toString())
+            .putString(KEY_REMINDERS_JSON, reminders.toString())
+            .putString(KEY_WATER_LOGS_JSON, water.toString()).apply();
+    }
+
+    static synchronized JSONArray forUpload(Context ctx) throws Exception {
+        JSONArray actions = new JSONArray(prefs(ctx).getString("web_pending", "[]"));
+        JSONArray nativeActions = pendingActions(ctx);
+        for (int i = 0; i < nativeActions.length(); i++) actions.put(nativeActions.get(i));
+        return actions;
+    }
+
+    static synchronized JSONObject snapshotForWeb(Context ctx) {
+        JSONObject out = new JSONObject();
         try {
-            return new JSONArray(raw);
-        } catch (Exception e) {
-            return new JSONArray();
+            out.put("actions", pendingActions(ctx));
+            JSONObject snapshot = new JSONObject();
+            snapshot.put("reminders", new JSONArray(getRemindersJson(ctx)));
+            snapshot.put("waterLogs", new JSONObject(getWaterLogsJson(ctx)));
+            snapshot.put("revision", prefs(ctx).getLong("server_revision", 0L));
+            snapshot.put("acknowledged", new JSONArray(prefs(ctx).getString(KEY_SERVER_ACKED_IDS, "[]")));
+            out.put("snapshot", snapshot);
+        } catch (Exception ignored) {
         }
+        return out;
+    }
+
+    static synchronized boolean install(Context ctx, JSONArray reminders, JSONObject water,
+        JSONArray included, JSONArray webPending, long revision, boolean fromServer) {
+        SharedPreferences prefs = prefs(ctx);
+        if (reminders == null || water == null || included == null) return false;
+        long currentRev = prefs.getLong("server_revision", 0L);
+        if (revision < currentRev) return false;
+        Set<String> ids = new HashSet<>();
+        for (int i = 0; i < included.length(); i++) ids.add(included.optString(i));
+        JSONArray pending;
+        try { pending = fromServer ? forUpload(ctx) : pendingActions(ctx); }
+        catch (Exception e) { return false; }
+        for (int i = 0; i < pending.length(); i++) {
+            // A widget tap raced this snapshot. Never replace it with older state.
+            if (!ids.contains(pending.optJSONObject(i).optString("opId"))) return false;
+        }
+        SharedPreferences.Editor edit = prefs.edit()
+            .putString(KEY_REMINDERS_JSON, reminders.toString())
+            .putString(KEY_WATER_LOGS_JSON, water.toString())
+            .putString("web_pending", fromServer ? "[]" : (webPending == null ? "[]" : webPending.toString()))
+            .putString(KEY_PENDING_REM_ACTIONS, "[]")
+            .putLong("server_revision", revision);
+        if (fromServer) {
+            try {
+                JSONArray existing = new JSONArray(prefs.getString(KEY_SERVER_ACKED_IDS, "[]"));
+                java.util.LinkedHashSet<String> merged = new java.util.LinkedHashSet<>();
+                for (int i = 0; i < existing.length(); i++) {
+                    String s = existing.optString(i);
+                    if (!s.isEmpty()) merged.add(s);
+                }
+                for (int i = 0; i < included.length(); i++) {
+                    String s = included.optString(i);
+                    if (!s.isEmpty()) merged.add(s);
+                }
+                JSONArray capped = new JSONArray();
+                int skip = Math.max(0, merged.size() - 200);
+                int idx = 0;
+                for (String s : merged) {
+                    if (idx++ >= skip) capped.put(s);
+                }
+                edit.putString(KEY_SERVER_ACKED_IDS, capped.toString());
+            } catch (Exception ignored) {
+                edit.putString(KEY_SERVER_ACKED_IDS, "[]");
+            }
+        } else {
+            edit.putString(KEY_SERVER_ACKED_IDS, "[]");
+        }
+        edit.apply();
+        return true;
     }
 }

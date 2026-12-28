@@ -6,7 +6,6 @@ import {
   ensureDirs,
   getMediaTmpDir,
   getUploadsDir,
-  mutateDb,
   readDb,
 } from '../store.mjs';
 import {
@@ -28,7 +27,7 @@ function fixLatin1Filename(name = '') {
 }
 
 export function registerMediaRoutes(app, ctx) {
-  const { broadcast, trimClipsStore } = ctx;
+  const { broadcast, insertClip } = ctx;
 
   const mediaStorage = multer.diskStorage({
     destination: (_req, _file, cb) => {
@@ -135,14 +134,14 @@ export function registerMediaRoutes(app, ctx) {
     res.sendFile(item.fullPath);
   });
 
-  app.post('/api/media/to-clip/:id', (req, res) => {
+  app.post('/api/media/to-clip/:id', async (req, res) => {
     const item = getMediaItem(req.params.id);
     if (!item) return res.status(404).json({ error: '文件不存在或已过期' });
 
     ensureDirs();
     const storedName = `${createId('f')}.${item.format}`;
     const destPath = path.join(getUploadsDir(), storedName);
-    fs.copyFileSync(item.fullPath, destPath);
+    await fs.promises.copyFile(item.fullPath, destPath);
 
     const db = readDb();
     const expireDays = Number(db.settings.autoExpireDays) || 7;
@@ -161,10 +160,7 @@ export function registerMediaRoutes(app, ctx) {
       source: 'media-workshop',
     };
 
-    mutateDb((store) => {
-      store.clips.unshift(clip);
-      trimClipsStore(store);
-    });
+    insertClip(clip);
 
     broadcast('clips:changed', { at: now });
     broadcast('clip:created', { clip, source: 'media-workshop' });

@@ -22,13 +22,7 @@ public final class ReminderAlarmScheduler {
     }
 
     public static String getTodayKey(Calendar cal) {
-        return String.format(
-            Locale.US,
-            "%04d-%02d-%02d",
-            cal.get(Calendar.YEAR),
-            cal.get(Calendar.MONTH) + 1,
-            cal.get(Calendar.DAY_OF_MONTH)
-        );
+        return BillPlan.date(cal);
     }
 
     public static String getTodayKey() {
@@ -56,22 +50,11 @@ public final class ReminderAlarmScheduler {
         return flags;
     }
 
-    public static void rescheduleAll(Context ctx) {
+    public static synchronized void rescheduleAll(Context ctx) {
         AlarmManager am = (AlarmManager) ctx.getSystemService(Context.ALARM_SERVICE);
         if (am == null) return;
 
-        // Cancel previously scheduled alarms
         Set<String> oldCodes = LazyPrefs.getScheduledAlarmCodes(ctx);
-        for (String codeStr : oldCodes) {
-            try {
-                int code = Integer.parseInt(codeStr);
-                Intent intent = new Intent(ctx, ReminderAlarmReceiver.class);
-                PendingIntent pi = PendingIntent.getBroadcast(ctx, code, intent, alarmFlags());
-                am.cancel(pi);
-            } catch (Exception ignored) {
-            }
-        }
-
         Set<String> newCodes = new HashSet<>();
         long now = System.currentTimeMillis();
         Calendar nowCal = Calendar.getInstance();
@@ -82,7 +65,6 @@ public final class ReminderAlarmScheduler {
         try {
             reminders = new JSONArray(LazyPrefs.getRemindersJson(ctx));
         } catch (Exception e) {
-            LazyPrefs.setScheduledAlarmCodes(ctx, newCodes);
             return;
         }
 
@@ -97,13 +79,18 @@ public final class ReminderAlarmScheduler {
             JSONObject checkins = rem.optJSONObject("checkins");
             if (id.isEmpty()) continue;
 
-            // Snooze takes priority if in the future
-            long snoozedUntil = rem.optLong("snoozedUntil", 0L);
-            if (snoozedUntil > now + 5_000L) {
-                String slotKey = rem.optString("snoozeSlotKey", todayKey + "|snooze");
-                int code = stableCode(id + "|snooze");
-                scheduleOne(ctx, am, code, snoozedUntil, id, type, title, note, slotKey);
+            long created = rem.optLong("createdAt", 0L);
+            JSONObject snoozes = AlarmSlots.snoozes(rem);
+            Set<String> pending = new HashSet<>();
+            for (java.util.Iterator<String> keys = snoozes.keys(); keys.hasNext();) {
+                String slot = keys.next();
+                String key = AlarmSlots.snooze(id, slot);
+                long until = snoozes.optLong(slot);
+                if (until <= lastDelivery(ctx, key) || (checkins != null && checkins.optLong(slot) > 0)) continue;
+                int code = stableCode(key);
+                scheduleOne(ctx, am, code, Math.max(now + 500L, until), id, type, title, note, slot);
                 newCodes.add(String.valueOf(code));
+                pending.add(slot);
             }
 
             if ("med".equals(type)) {
@@ -122,19 +109,23 @@ public final class ReminderAlarmScheduler {
 
                     String slotKeyToday = todayKey + "|" + hmStr;
                     boolean doneToday = checkins != null && checkins.optLong(slotKeyToday, 0L) > 0L;
-                    if (slot.getTimeInMillis() <= now + 5_000L || doneToday) {
+                    long target = slot.getTimeInMillis();
+                    if (target + 60_000L <= created || target <= lastDelivery(ctx, id + "|" + hmStr)
+                        || doneToday || pending.contains(slotKeyToday)) {
                         slot.add(Calendar.DAY_OF_YEAR, 1);
                     }
                     String targetSlotKey = getTodayKey(slot) + "|" + hmStr;
                     int code = stableCode(id + "|" + hmStr);
-                    scheduleOne(ctx, am, code, slot.getTimeInMillis(), id, "med", title, note, targetSlotKey);
+                    scheduleOne(ctx, am, code, Math.max(now + 500L, slot.getTimeInMillis()), id, "med", title, note, targetSlotKey);
                     newCodes.add(String.valueOf(code));
                 }
             } else if ("water".equals(type)) {
                 int intervalMin = Math.max(15, Math.min(480, rem.optInt("intervalMinutes", 90)));
                 int[] startHM = parseHM(rem.optString("startTime", "09:30"), 9, 30);
                 int[] endHM = parseHM(rem.optString("endTime", "22:00"), 22, 0);
-                long triggerAt = computeNextWaterTrigger(now, intervalMin, startHM, endHM);
+                if (!pending.isEmpty()) continue;
+                long last = Math.max(rem.optLong("lastFiredAt"), lastDelivery(ctx, id + "|water"));
+                long triggerAt = computeNextWaterTrigger(now, last, intervalMin, startHM, endHM);
                 Calendar trigCal = Calendar.getInstance();
                 trigCal.setTimeInMillis(triggerAt);
                 String slotKey = getTodayKey(trigCal) + "|" + String.format(
@@ -144,22 +135,32 @@ public final class ReminderAlarmScheduler {
                 scheduleOne(ctx, am, code, triggerAt, id, "water", title, note, slotKey);
                 newCodes.add(String.valueOf(code));
             } else if ("bill".equals(type)) {
-                long triggerAt = computeNextBillTrigger(rem, checkins, now);
-                if (triggerAt > now + 5_000L) {
-                    Calendar tc = Calendar.getInstance();
-                    tc.setTimeInMillis(triggerAt);
-                    String slotKey = getTodayKey(tc) + "|bill";
+                int[] hm = parseHM(rem.optString("time"), 10, 0);
+                String once = "once".equals(rem.optString("cycle")) ? rem.optString("targetDate") : null;
+                long earliest = Math.max(created - 59999L, lastDelivery(ctx, id + "|bill") + 1L);
+                BillPlan plan = BillPlan.next(nowCal, hm[0], hm[1], once,
+                    Math.max(1, Math.min(31, rem.optInt("dayOfMonth", 1))),
+                    Math.max(0, Math.min(30, rem.optInt("remindDaysBefore", 2))),
+                    slot -> checkins != null && checkins.optLong(slot) > 0, earliest);
+                if (plan != null && !pending.contains(plan.slot)) {
                     int code = stableCode(id + "|bill");
-                    scheduleOne(ctx, am, code, triggerAt, id, "bill", title, note, slotKey);
+                    scheduleOne(ctx, am, code, Math.max(now + 500L, plan.alarm), id, type, title, note, plan.slot);
                     newCodes.add(String.valueOf(code));
                 }
             }
         }
-
+        // Replacing the same PendingIntent updates its alarm. Only cancel obsolete slots.
+        oldCodes.removeAll(newCodes);
+        for (String raw : oldCodes) {
+            int code = Integer.parseInt(raw);
+            PendingIntent pi = PendingIntent.getBroadcast(ctx, code, new Intent(ctx, ReminderAlarmReceiver.class), alarmFlags());
+            am.cancel(pi);
+        }
         LazyPrefs.setScheduledAlarmCodes(ctx, newCodes);
+        cancelObsolete(ctx, reminders);
     }
 
-    private static long computeNextWaterTrigger(long now, int intervalMin, int[] startHM, int[] endHM) {
+    private static long computeNextWaterTrigger(long now, long last, int intervalMin, int[] startHM, int[] endHM) {
         Calendar start = Calendar.getInstance();
         start.setTimeInMillis(now);
         start.set(Calendar.HOUR_OF_DAY, startHM[0]);
@@ -175,84 +176,118 @@ public final class ReminderAlarmScheduler {
         end.set(Calendar.MILLISECOND, 0);
 
         long stepMs = intervalMin * 60_000L;
-        long cursor = start.getTimeInMillis();
-        while (cursor <= end.getTimeInMillis()) {
-            if (cursor > now + 15_000L) return cursor;
-            cursor += stepMs;
-        }
+        long cursor = Math.max(start.getTimeInMillis(), last > 0 ? last + stepMs : now + stepMs);
+        cursor = Math.max(cursor, now + 500L);
+        if (cursor <= end.getTimeInMillis()) return cursor;
         start.add(Calendar.DAY_OF_YEAR, 1);
         return start.getTimeInMillis();
     }
 
-    private static long computeNextBillTrigger(JSONObject rem, JSONObject checkins, long now) {
-        int[] hm = parseHM(rem.optString("time", "10:00"), 10, 0);
-        int daysBefore = Math.max(0, Math.min(30, rem.optInt("remindDaysBefore", 2)));
-        String cycle = rem.optString("cycle", "monthly");
-
-        if ("once".equals(cycle)) {
-            String targetDate = rem.optString("targetDate", "");
-            String[] p = targetDate.split("-");
-            if (p.length != 3) return 0L;
-            try {
-                Calendar due = Calendar.getInstance();
-                due.set(Integer.parseInt(p[0]), Integer.parseInt(p[1]) - 1, Integer.parseInt(p[2]), hm[0], hm[1], 0);
-                due.set(Calendar.MILLISECOND, 0);
-                if (checkins != null && checkins.optLong(targetDate, 0L) > 0L) return 0L;
-                due.add(Calendar.DAY_OF_YEAR, -daysBefore);
-                if (due.getTimeInMillis() > now + 5_000L) return due.getTimeInMillis();
-                // If already inside remind window, fire next day at configured time until checked
-                Calendar retry = Calendar.getInstance();
-                retry.setTimeInMillis(now);
-                retry.set(Calendar.HOUR_OF_DAY, hm[0]);
-                retry.set(Calendar.MINUTE, hm[1]);
-                retry.set(Calendar.SECOND, 0);
-                retry.set(Calendar.MILLISECOND, 0);
-                if (retry.getTimeInMillis() <= now + 5_000L) retry.add(Calendar.DAY_OF_YEAR, 1);
-                return retry.getTimeInMillis();
-            } catch (Exception e) {
-                return 0L;
-            }
-        }
-
-        int dayOfMonth = Math.max(1, Math.min(31, rem.optInt("dayOfMonth", 1)));
-        Calendar cal = Calendar.getInstance();
-        cal.setTimeInMillis(now);
-        for (int addMonth = 0; addMonth <= 2; addMonth++) {
-            Calendar due = (Calendar) cal.clone();
-            due.set(Calendar.DAY_OF_MONTH, 1);
-            due.add(Calendar.MONTH, addMonth);
-            int maxDay = due.getActualMaximum(Calendar.DAY_OF_MONTH);
-            due.set(Calendar.DAY_OF_MONTH, Math.min(dayOfMonth, maxDay));
-            due.set(Calendar.HOUR_OF_DAY, hm[0]);
-            due.set(Calendar.MINUTE, hm[1]);
-            due.set(Calendar.SECOND, 0);
-            due.set(Calendar.MILLISECOND, 0);
-
-            due.add(Calendar.DAY_OF_YEAR, -daysBefore);
-            if (due.getTimeInMillis() > now + 5_000L) {
-                return due.getTimeInMillis();
-            }
-        }
-        return 0L;
+    private static long lastDelivery(Context ctx, String key) {
+        return ctx.getSharedPreferences("alarm_delivery", Context.MODE_PRIVATE)
+            .getLong(String.valueOf(stableCode(key)), 0);
     }
 
-    public static void scheduleSnooze(
-        Context ctx,
-        String reminderId,
-        String slotKey,
-        String type,
-        String title,
-        String note,
-        int minutes
-    ) {
-        AlarmManager am = (AlarmManager) ctx.getSystemService(Context.ALARM_SERVICE);
-        if (am == null) return;
-        long triggerAt = System.currentTimeMillis() + Math.max(1, minutes) * 60_000L;
-        int code = stableCode(reminderId + "|snooze");
-        scheduleOne(ctx, am, code, triggerAt, reminderId, type, title, note, slotKey);
-        Set<String> codes = LazyPrefs.getScheduledAlarmCodes(ctx);
-        codes.add(String.valueOf(code));
-        LazyPrefs.setScheduledAlarmCodes(ctx, codes);
+    static synchronized boolean delivered(Context ctx, int code, String id, String slot, long trigger) {
+        if (slot == null || id == null || trigger <= 0) return false;
+        if (!LazyPrefs.getScheduledAlarmCodes(ctx).contains(String.valueOf(code))) return false;
+        try {
+            JSONArray list = new JSONArray(LazyPrefs.getRemindersJson(ctx));
+            for (int i = 0; i < list.length(); i++) {
+                JSONObject rem = list.getJSONObject(i);
+                if (!rem.optString("id").equals(id)) continue;
+                JSONObject checks = rem.optJSONObject("checkins");
+                if (!rem.optBoolean("enabled", true) || (checks != null && checks.optLong(slot) > 0)) return false;
+                long now = System.currentTimeMillis();
+                String regular = AlarmSlots.regular(id, rem.optString("type"), slot);
+                String snooze = AlarmSlots.snooze(id, slot);
+                if (trigger <= lastDelivery(ctx, code == stableCode(snooze) ? snooze : regular)) return false;
+                long mark = Math.max(now, trigger);
+                android.content.SharedPreferences.Editor edit = ctx.getSharedPreferences("alarm_delivery", Context.MODE_PRIVATE)
+                    .edit().putLong(String.valueOf(code), mark);
+                if (code == stableCode(snooze)) edit.putLong(String.valueOf(stableCode(regular)), mark);
+                edit.apply();
+                return true;
+            }
+        } catch (Exception ignored) {}
+        return false;
+    }
+
+    // An alarm can fire just as the PC advances its timer. Use the same receipt
+    // for both paths, including after a reconnect that cleared a due snooze.
+    static synchronized void dueFromPc(Context ctx, JSONObject event) {
+        if (event.optBoolean("isTest")) return;
+        String id = event.optString("reminderId"), slot = event.optString("slotKey");
+        String type = event.optString("type");
+        String regular = AlarmSlots.regular(id, type, slot);
+        long until = event.optLong("snoozedUntil");
+        String key = until > 0 ? AlarmSlots.snooze(id, slot) : regular;
+        long last = lastDelivery(ctx, key);
+        long fired = event.optLong("firedAt");
+        if (fired <= 0 || (until > 0 && last >= until)) return;
+        Calendar day = Calendar.getInstance();
+        day.setTimeInMillis(fired);
+        day.set(Calendar.HOUR_OF_DAY, 0);
+        day.set(Calendar.MINUTE, 0);
+        day.set(Calendar.SECOND, 0);
+        day.set(Calendar.MILLISECOND, 0);
+        if (until == 0 && !"water".equals(type) && last >= day.getTimeInMillis()) return;
+        JSONArray list;
+        try { list = new JSONArray(LazyPrefs.getRemindersJson(ctx)); }
+        catch (Exception e) { return; }
+        for (int i = 0; i < list.length(); i++) {
+            JSONObject rem = list.optJSONObject(i);
+            if (rem == null || !id.equals(rem.optString("id")) || !rem.optBoolean("enabled", true)) continue;
+            JSONObject checks = rem.optJSONObject("checkins");
+            if ((checks != null && checks.optLong(slot) > 0) || AlarmSlots.snoozes(rem).optLong(slot) > until) return;
+            if ("water".equals(type) && (rem.optLong("lastDrinkAt") >= fired ||
+                (until == 0 && fired - last < rem.optLong("intervalMinutes", 90) * 60000L))) return;
+            long now = System.currentTimeMillis();
+            long mark = Math.max(now, Math.max(fired, until));
+            int code = stableCode(key);
+            ctx.getSharedPreferences("alarm_delivery", Context.MODE_PRIVATE).edit()
+                .putLong(String.valueOf(code), mark).putLong(String.valueOf(stableCode(regular)), mark).apply();
+            ReminderAlarmReceiver.showReminderNotification(ctx, code, id, type, event.optString("title"),
+                event.optString("message"), slot, false);
+            rescheduleAll(ctx);
+            return;
+        }
+    }
+
+    // Notification lifetime and AlarmManager lifetime are independent. In particular,
+    // removing the last one-shot alarm must not retract the notification just posted.
+    private static void cancelObsolete(Context ctx, JSONArray list) {
+        android.app.NotificationManager nm = ctx.getSystemService(android.app.NotificationManager.class);
+        if (nm == null) return;
+        for (android.service.notification.StatusBarNotification n : nm.getActiveNotifications()) {
+            android.os.Bundle extras = n.getNotification().extras;
+            String id = extras.getString("lazyId"), slot = extras.getString("lazySlot");
+            if (id == null || slot == null || extras.getBoolean("lazyTest")) continue;
+            boolean keep = false;
+            for (int i = 0; i < list.length(); i++) {
+                JSONObject rem = list.optJSONObject(i);
+                if (rem == null || !id.equals(rem.optString("id")) || !rem.optBoolean("enabled", true)) continue;
+                JSONObject checks = rem.optJSONObject("checkins");
+                keep = (checks == null || checks.optLong(slot) == 0) &&
+                    AlarmSlots.snoozes(rem).optLong(slot) <= System.currentTimeMillis();
+                if ("water".equals(rem.optString("type")) && rem.optLong("lastDrinkAt") >= n.getPostTime()) keep = false;
+                break;
+            }
+            if (!keep) nm.cancel(n.getId());
+        }
+    }
+
+    static void cancelResolved(Context ctx, String id, String type, String slot) {
+        android.app.NotificationManager nm = ctx.getSystemService(android.app.NotificationManager.class);
+        if (nm == null) return;
+        for (android.service.notification.StatusBarNotification n : nm.getActiveNotifications()) {
+            android.os.Bundle extras = n.getNotification().extras;
+            if (extras.getBoolean("lazyTest") || !extras.containsKey("lazyId")) continue;
+            if (id == null || id.isEmpty()) {
+                if ("water".equals(type) && "water".equals(extras.getString("lazyType"))) nm.cancel(n.getId());
+            } else if (id.equals(extras.getString("lazyId")) &&
+                (slot == null || slot.isEmpty() || slot.equals(extras.getString("lazySlot")))) nm.cancel(n.getId());
+        }
     }
 
     private static void scheduleOne(
@@ -273,6 +308,7 @@ public final class ReminderAlarmScheduler {
         intent.putExtra("note", note);
         intent.putExtra("slotKey", slotKey);
         intent.putExtra("notifId", requestCode);
+        intent.putExtra("triggerAt", triggerAtMs);
         PendingIntent pi = PendingIntent.getBroadcast(ctx, requestCode, intent, alarmFlags());
 
         try {
@@ -294,6 +330,6 @@ public final class ReminderAlarmScheduler {
 
     public static int stableCode(String key) {
         int h = key.hashCode() & 0x0fffffff;
-        return 40000 + (h % 50000);
+        return 40000 + h;
     }
 }

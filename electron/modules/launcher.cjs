@@ -130,7 +130,7 @@ function createLauncherManager({
       tab: launcherCurrentTab,
       isDark: nativeTheme.shouldUseDarkColors,
       apps: appIndexer ? appIndexer.getCachedApps() : [],
-      clips: serverHandle ? serverHandle.getClips() : [],
+      clips: serverHandle ? serverHandle.getDesktopClips() : [],
       hotkeys: getCurrentHotkeys(),
       keepAwake: isKeepAwake(),
     };
@@ -329,13 +329,13 @@ function createLauncherManager({
       const serverHandle = getServerHandle();
       if (!serverHandle || !payload?.id) return [];
       serverHandle.togglePinClip(payload.id, Boolean(payload.pinned));
-      return serverHandle.getClips();
+      return serverHandle.getDesktopClips();
     });
     ipcMain.handle('launcher:delete-clip', (_e, id) => {
       const serverHandle = getServerHandle();
       if (!serverHandle || !id) return [];
       serverHandle.deleteClipById(id);
-      return serverHandle.getClips();
+      return serverHandle.getDesktopClips();
     });
     ipcMain.handle('launcher:create-quick-reminder', (_e, payload) => {
       const serverHandle = getServerHandle();

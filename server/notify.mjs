@@ -1,3 +1,4 @@
+import { publicRequest } from './push-request.mjs';
 import { spawn } from 'node:child_process';
 
 function escapeXml(str = '') {
@@ -9,8 +10,8 @@ function escapeXml(str = '') {
     .replaceAll("'", '&apos;');
 }
 
-function escapePsSingleQuoted(str = '') {
-  return String(str).replaceAll("'", "''");
+function toastText(value) {
+  return String(value).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, '').slice(0, 2048);
 }
 
 /**
@@ -20,10 +21,8 @@ function escapePsSingleQuoted(str = '') {
 export function sendWindowsToast(title, body) {
   if (process.platform !== 'win32') return;
 
-  const safeTitle = escapePsSingleQuoted(title || '懒人工具箱');
-  const safeBody = escapePsSingleQuoted(body || '');
-  const xmlTitle = escapePsSingleQuoted(escapeXml(title || '懒人工具箱'));
-  const xmlBody = escapePsSingleQuoted(escapeXml(body || ''));
+  const safeTitle = toastText(title || '懒人工具箱');
+  const safeBody = toastText(body || '');
 
   const psScript = `
 $ErrorActionPreference = 'Stop'
@@ -34,8 +33,8 @@ try {
 <toast duration="short">
   <visual>
     <binding template="ToastGeneric">
-      <text>${xmlTitle}</text>
-      <text>${xmlBody}</text>
+      <text>$env:LAZY_XML_TITLE</text>
+      <text>$env:LAZY_XML_BODY</text>
     </binding>
   </visual>
   <audio src="ms-winsoundevent:Notification.Reminder" />
@@ -52,8 +51,8 @@ try {
     Add-Type -AssemblyName System.Drawing
     $n = New-Object System.Windows.Forms.NotifyIcon
     $n.Icon = [System.Drawing.SystemIcons]::Information
-    $n.BalloonTipTitle = '${safeTitle}'
-    $n.BalloonTipText = '${safeBody}'
+    $n.BalloonTipTitle = $env:LAZY_TITLE
+    $n.BalloonTipText = $env:LAZY_BODY
     $n.Visible = $true
     $n.ShowBalloonTip(6000)
     Start-Sleep -Seconds 6
@@ -67,6 +66,8 @@ try {
       'powershell.exe',
       ['-NoProfile', '-NonInteractive', '-Command', psScript],
       {
+        env: { ...process.env, LAZY_TITLE: safeTitle, LAZY_BODY: safeBody,
+          LAZY_XML_TITLE: escapeXml(safeTitle), LAZY_XML_BODY: escapeXml(safeBody) },
         stdio: 'ignore',
         windowsHide: true,
         detached: true,
@@ -112,10 +113,10 @@ export async function sendExternalPush(settings, title, body) {
         const encodedTitle = encodeURIComponent(title || '懒人工具箱');
         const encodedBody = encodeURIComponent(body || '提醒时间到了');
         targetUrl = `${targetUrl}/${encodedTitle}/${encodedBody}?group=LazyBox`;
-        const resp = await fetch(targetUrl, { signal: controller.signal });
+        const resp = await publicRequest(targetUrl, { signal: controller.signal });
         return { ok: resp.ok, status: resp.status, channel: 'bark' };
       }
-      const resp = await fetch(targetUrl, {
+      const resp = await publicRequest(targetUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json; charset=utf-8' },
         body: JSON.stringify({ title, body, group: 'LazyBox' }),
@@ -125,7 +126,7 @@ export async function sendExternalPush(settings, title, body) {
     }
 
     // Default to ntfy / generic HTTP POST
-    const resp = await fetch(rawUrl, {
+    const resp = await publicRequest(rawUrl, {
       method: 'POST',
       headers: {
         'Content-Type': 'text/plain; charset=utf-8',

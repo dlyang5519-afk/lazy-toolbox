@@ -1,3 +1,4 @@
+import type { Action, ReminderState } from './lib/reminderJournal';
 import type {
   ApkInfo,
   AppSettings,
@@ -6,7 +7,6 @@ import type {
   MediaCapabilities,
   MediaExtractResult,
   NetworkSnapshot,
-  Reminder,
   SoftwareItem,
 } from './types';
 import { getServerOrigin } from './lib/offlineStore';
@@ -41,7 +41,7 @@ async function requestJson<T>(
       } catch {
         // ignore
       }
-      throw new Error(message);
+      throw Object.assign(new Error(message), { status: resp.status });
     }
     return resp.json() as Promise<T>;
   } finally {
@@ -61,8 +61,8 @@ export const api = {
     ),
 
   // Offline reconnect merge
-  syncOffline: (payload: { reminders: Reminder[]; waterLogs: Record<string, number> }) =>
-    requestJson<{ reminders: Reminder[]; waterLogs: Record<string, number> }>(
+  syncOffline: (payload: { actions: Action[]; legacy?: ReminderState }) =>
+    requestJson<ReminderState & { acknowledged: string[] }>(
       '/api/sync/offline',
       {
         method: 'POST',
@@ -72,37 +72,7 @@ export const api = {
     ),
 
   // Reminders
-  getReminders: () =>
-    requestJson<{ reminders: Reminder[]; waterLogs: Record<string, number> }>('/api/reminders'),
-  createReminder: (payload: Partial<Reminder>) =>
-    requestJson<{ reminder: Reminder }>('/api/reminders', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
-  updateReminder: (id: string, payload: Partial<Reminder>) =>
-    requestJson<{ reminder: Reminder }>(`/api/reminders/${encodeURIComponent(id)}`, {
-      method: 'PUT',
-      body: JSON.stringify(payload),
-    }),
-  deleteReminder: (id: string) =>
-    requestJson<{ ok: boolean }>(`/api/reminders/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-    }),
-  checkinReminder: (id: string, slotKey: string, done: boolean) =>
-    requestJson<{ reminder: Reminder }>(`/api/reminders/${encodeURIComponent(id)}/checkin`, {
-      method: 'POST',
-      body: JSON.stringify({ slotKey, done }),
-    }),
-  snoozeReminder: (id: string, minutes: number, slotKey?: string) =>
-    requestJson<{ reminder: Reminder }>(`/api/reminders/${encodeURIComponent(id)}/snooze`, {
-      method: 'POST',
-      body: JSON.stringify({ minutes, slotKey }),
-    }),
-  logWater: (date: string, delta: number) =>
-    requestJson<{ date: string; count: number }>('/api/water/log', {
-      method: 'POST',
-      body: JSON.stringify({ date, delta }),
-    }),
+  getReminders: () => requestJson<ReminderState>('/api/reminders'),
   testNotify: () =>
     requestJson<{
       ok: boolean;
@@ -112,18 +82,19 @@ export const api = {
 
   // Clipboard / Relay
   getClips: () => requestJson<{ clips: ClipItem[] }>('/api/clips'),
-  addTextClip: (text: string, pinned = false, extra?: { source?: string; openOnPc?: boolean }) =>
+  addTextClip: (text: string, pinned = false, extra?: { source?: string; openOnPc?: boolean; opId?: string }) =>
     requestJson<{ clip: ClipItem; openedUrl?: string | null }>('/api/clips/text', {
       method: 'POST',
       body: JSON.stringify({ text, pinned, ...(extra || {}) }),
     }),
-  uploadClipFile: (file: File | Blob, fileName?: string, caption = '') => {
+  uploadClipFile: (file: File | Blob, fileName?: string, caption = '', opId?: string) => {
     const fd = new FormData();
     if (file instanceof File) {
       fd.append('file', file, fileName || file.name);
     } else {
       fd.append('file', file, fileName || `image-${Date.now()}.png`);
     }
+    if (opId) fd.append('opId', opId);
     if (caption) fd.append('caption', caption);
     return requestJson<{ clip: ClipItem }>(
       '/api/clips/upload',

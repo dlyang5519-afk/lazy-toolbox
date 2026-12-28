@@ -43,7 +43,7 @@ export function registerSoftwareRoutes(app) {
         .replace(/\/releases.*$/i, '')
         .replace(/\/+$/, '')
         .replace(/\.git$/i, '');
-      if (!/^[^/]+\/[^/]+$/.test(repo)) {
+      if (!/^[\w-]+\/[\w.-]+$/.test(repo) || /\/\.{1,2}$/.test(repo)) {
         return res
           .status(400)
           .json({ error: '请输入正确的 GitHub 仓库（例如 owner/repo 或 GitHub 链接）' });

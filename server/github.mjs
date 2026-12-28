@@ -1,9 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { getDataDir, ensureDirs } from './store.mjs';
+import { getDataDir, ensureDirs, writeJsonAtomic } from './store.mjs';
 
 const CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
 
+let cacheTimer;
 let memoryCache = null;
 let loadedCachePath = null;
 
@@ -32,11 +33,13 @@ function readCache() {
 function setCacheEntry(key, entry) {
   const cache = readCache();
   cache[key] = entry;
-  ensureDirs();
-  const cachePath = getCachePath();
-  const tmpPath = `${cachePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(cache, null, 2), 'utf8');
-  fs.renameSync(tmpPath, cachePath);
+  if (cacheTimer) return;
+  const file = getCachePath();
+  cacheTimer = setTimeout(() => {
+    cacheTimer = null;
+    try { writeJsonAtomic(file, cache); }
+    catch (err) { console.warn('[github] cache write failed:', err.code); }
+  }, 200);
 }
 
 const IGNORE_ASSET_PATTERN =

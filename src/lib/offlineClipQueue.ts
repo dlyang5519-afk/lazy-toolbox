@@ -51,10 +51,10 @@ async function putItem(item: OfflineQueuedClip): Promise<OfflineQueuedClip> {
   });
 }
 
-export async function enqueueOfflineText(text: string, openOnPc = false): Promise<OfflineQueuedClip> {
+export async function enqueueOfflineText(text: string, openOnPc = false, id = makeQueueId()): Promise<OfflineQueuedClip> {
   const trimmed = text.trim();
   return putItem({
-    id: makeQueueId(),
+    id,
     kind: 'text',
     text: trimmed,
     openOnPc,
@@ -63,7 +63,7 @@ export async function enqueueOfflineText(text: string, openOnPc = false): Promis
   });
 }
 
-export async function enqueueOfflineFile(file: File): Promise<OfflineQueuedClip> {
+export async function enqueueOfflineFile(file: File, id = makeQueueId()): Promise<OfflineQueuedClip> {
   if (file.size > MAX_QUEUED_FILE_BYTES) {
     throw new Error('离线暂存单文件最大 30MB');
   }
@@ -71,7 +71,7 @@ export async function enqueueOfflineFile(file: File): Promise<OfflineQueuedClip>
     file.type.startsWith('image/') ||
     /\.(png|jpe?g|webp|gif|bmp|heic|heif|avif)$/i.test(file.name);
   return putItem({
-    id: makeQueueId(),
+    id,
     kind: isImage ? 'image' : 'file',
     fileName: file.name,
     mimeType: file.type || 'application/octet-stream',
@@ -123,26 +123,32 @@ export async function removeOfflineQueueItem(id: string): Promise<void> {
   }
 }
 
-export async function flushOfflineQueue(senders: {
-  sendText: (text: string, openOnPc?: boolean) => Promise<void>;
-  sendFile: (blob: Blob, fileName: string) => Promise<void>;
-}): Promise<number> {
+export async function flushOfflineQueue(
+  senders: {
+    sendText: (id: string, text: string, openOnPc?: boolean) => Promise<void>;
+    sendFile: (id: string, blob: Blob, fileName: string) => Promise<void>;
+  },
+  shouldStop?: () => boolean
+): Promise<{ flushed: number; failed: boolean }> {
   const items = await listOfflineQueue();
-  if (items.length === 0) return 0;
+  if (items.length === 0) return { flushed: 0, failed: false };
   let flushed = 0;
+  let failed = false;
   // Send oldest first to preserve chronological order
   for (const item of [...items].reverse()) {
+    if (shouldStop?.()) break;
     try {
       if (item.kind === 'text' && item.text) {
-        await senders.sendText(item.text, item.openOnPc);
+        await senders.sendText(item.id, item.text, item.openOnPc);
       } else if (item.blob && item.fileName) {
-        await senders.sendFile(item.blob, item.fileName);
+        await senders.sendFile(item.id, item.blob, item.fileName);
       }
       await removeOfflineQueueItem(item.id);
       flushed += 1;
     } catch {
+      failed = true;
       break;
     }
   }
-  return flushed;
+  return { flushed, failed };
 }

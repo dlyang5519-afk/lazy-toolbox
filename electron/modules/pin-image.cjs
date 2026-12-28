@@ -17,6 +17,7 @@ function createPinImageManager({
   app,
   BrowserWindow,
   clipboard,
+  clipboardSync,
   ipcMain,
   nativeImage,
   screen,
@@ -64,11 +65,11 @@ function createPinImageManager({
       if (!entry) return { ok: false };
       const img = nativeImage.createFromBuffer(entry.buffer);
       if (img.isEmpty()) return { ok: false };
-      clipboard.writeImage(img);
+      clipboardSync.writeImage(img);
       return { ok: true };
     });
 
-    ipcMain.handle('pin:save-desktop', (event) => {
+    ipcMain.handle('pin:save-desktop', async (event) => {
       const entry = byWebContentsId.get(event.sender.id);
       if (!entry) return { ok: false };
       const desktop = app.getPath('desktop');
@@ -79,7 +80,7 @@ function createPinImageManager({
         outPath = path.join(desktop, `贴屏_${stamp}_${n}.png`);
         n += 1;
       }
-      fs.writeFileSync(outPath, entry.buffer);
+      await fs.promises.writeFile(outPath, entry.buffer, { flag: 'wx' });
       showSimpleNotification?.('贴屏图片已存桌面', path.basename(outPath), () =>
         shell.showItemInFolder(outPath)
       );
@@ -94,7 +95,7 @@ function createPinImageManager({
     });
   }
 
-  function resolveImageBuffer(clipId) {
+  async function resolveImageBuffer(clipId) {
     const serverHandle = getServerHandle?.();
 
     if (clipId && serverHandle) {
@@ -102,7 +103,7 @@ function createPinImageManager({
       if (clip && clip.kind === 'image' && clip.storedName) {
         const imgPath = path.join(serverHandle.getUploadsDir(), path.basename(clip.storedName));
         if (fs.existsSync(imgPath)) {
-          return fs.readFileSync(imgPath);
+          return fs.promises.readFile(imgPath).catch(() => null);
         }
       }
     }
@@ -123,7 +124,7 @@ function createPinImageManager({
       if (latestImg) {
         const imgPath = path.join(serverHandle.getUploadsDir(), path.basename(latestImg.storedName));
         if (fs.existsSync(imgPath)) {
-          return fs.readFileSync(imgPath);
+          return fs.promises.readFile(imgPath).catch(() => null);
         }
       }
     }
@@ -131,15 +132,42 @@ function createPinImageManager({
     return null;
   }
 
-  function pinFromClipboardOrClip(clipId = '') {
+  async function decodeRaster(raw) {
+    const image = nativeImage.createFromBuffer(raw);
+    if (!image.isEmpty()) return image;
+    const gif = raw.toString('ascii', 0, 3) === 'GIF';
+    if (!gif && raw.toString('ascii', 8, 12) !== 'WEBP') return image;
+    // Chromium can decode GIF/WebP first frames even when nativeImage cannot.
+    const decoder = new BrowserWindow({ show: false, webPreferences: {
+      sandbox: true, contextIsolation: true, nodeIntegration: false,
+    } });
+    try {
+      await decoder.loadURL('data:text/html,<canvas></canvas>');
+      const data = 'data:image/' + (gif ? 'gif' : 'webp') + ';base64,' + raw.toString('base64');
+      const png = await decoder.webContents.executeJavaScript(`(async () => {
+        const img = new Image();
+        img.src = ${JSON.stringify(data)};
+        await img.decode();
+        const c = document.querySelector('canvas');
+        if (img.width * img.height > 32000000) throw Error('图片太大');
+        c.width = img.width; c.height = img.height;
+        c.getContext('2d').drawImage(img, 0, 0);
+        return c.toDataURL();
+      })()`);
+      return nativeImage.createFromDataURL(png);
+    } catch { return image; }
+    finally { decoder.destroy(); }
+  }
+
+  async function pinFromClipboardOrClip(clipId = '') {
     registerIpc();
-    const rawBuf = resolveImageBuffer(clipId);
+    const rawBuf = await resolveImageBuffer(clipId);
     if (!rawBuf || rawBuf.length === 0) {
       showSimpleNotification?.('没有可贴屏的图片', '先截图或复制一张图片再试');
       return { ok: false, error: '没有可贴屏的图片' };
     }
 
-    const img = nativeImage.createFromBuffer(rawBuf);
+    const img = await decodeRaster(rawBuf);
     if (img.isEmpty()) {
       showSimpleNotification?.('图片格式不支持', '请换一张 PNG/JPG 图片再试');
       return { ok: false, error: '图片无法解析' };

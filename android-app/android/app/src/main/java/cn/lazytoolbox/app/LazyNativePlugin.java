@@ -242,7 +242,7 @@ public class LazyNativePlugin extends Plugin {
 
     @PluginMethod
     public void consumePendingShares(PluginCall call) {
-        JSONArray arr = LazyPrefs.consumePendingShares(getContext());
+        JSONArray arr = LazyPrefs.consumePendingShares(getContext(), call.getArray("acknowledged", new JSArray()));
         JSArray out = new JSArray();
         for (int i = 0; i < arr.length(); i++) {
             JSONObject obj = arr.optJSONObject(i);
@@ -258,27 +258,37 @@ public class LazyNativePlugin extends Plugin {
         Context ctx = getContext();
         JSArray reminders = call.getArray("reminders");
         JSObject waterLogs = call.getObject("waterLogs");
-        if (reminders != null) {
-            LazyPrefs.setRemindersJson(ctx, reminders.toString());
+        boolean installed = LazyPrefs.install(ctx, reminders, waterLogs, call.getArray("nativeIds"),
+            call.getArray("pending", new JSArray()), call.getLong("revision", 0L), false);
+        if (installed) {
+            ReminderAlarmScheduler.rescheduleAll(ctx);
+            LazyWidgetProvider.refreshAll(ctx);
         }
-        if (waterLogs != null) {
-            LazyPrefs.setWaterLogsJson(ctx, waterLogs.toString());
-        }
-        ReminderAlarmScheduler.rescheduleAll(ctx);
-        LazyWidgetProvider.refreshAll(ctx);
-        call.resolve(buildStatusObject(ctx));
+        JSObject status = buildStatusObject(ctx);
+        status.put("installed", installed);
+        call.resolve(status);
     }
 
     @PluginMethod
     public void consumePendingReminderActions(PluginCall call) {
-        JSONArray arr = LazyPrefs.consumePendingReminderActions(getContext());
+        JSONObject bundle = LazyPrefs.snapshotForWeb(getContext());
+        JSONArray arr = bundle.optJSONArray("actions");
         JSArray out = new JSArray();
-        for (int i = 0; i < arr.length(); i++) {
-            JSONObject obj = arr.optJSONObject(i);
-            if (obj != null) out.put(obj);
+        if (arr != null) {
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject obj = arr.optJSONObject(i);
+                if (obj != null) out.put(obj);
+            }
         }
         JSObject ret = new JSObject();
         ret.put("actions", out);
+        JSONObject snapshot = bundle.optJSONObject("snapshot");
+        if (snapshot != null) {
+            try {
+                ret.put("snapshot", JSObject.fromJSONObject(snapshot));
+            } catch (Exception ignored) {
+            }
+        }
         call.resolve(ret);
     }
 
@@ -415,7 +425,7 @@ public class LazyNativePlugin extends Plugin {
 
     private File downloadTempFile(String url, String fileName) throws Exception {
         File dir = new File(getContext().getCacheDir(), "shared_files");
-        if (!dir.exists()) dir.mkdirs();
+        CacheFiles.prepare(dir);
         String safeName = GalleryAndFileHelper.sanitizeFileName(fileName, "file_" + System.currentTimeMillis());
         File dest = new File(dir, safeName);
         return PcHttpHelper.downloadToFile(url, dest);
