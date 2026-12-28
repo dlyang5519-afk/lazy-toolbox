@@ -21,6 +21,7 @@ let state = {
 };
 
 const elQuery = document.getElementById('query');
+const elPanel = document.querySelector('.panel');
 const elBody = document.getElementById('body');
 const elTabLaunch = document.getElementById('tab-launch');
 const elTabClip = document.getElementById('tab-clipboard');
@@ -155,13 +156,34 @@ function esc(str) {
   return String(str ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
 
+function hl(text, q) {
+  const s = String(text ?? '');
+  if (!q) return esc(s);
+  const idx = s.toLowerCase().indexOf(q);
+  if (idx < 0) return esc(s);
+  return `${esc(s.slice(0, idx))}<mark>${esc(s.slice(idx, idx + q.length))}</mark>${esc(s.slice(idx + q.length))}`;
+}
+
+function setSelected(idx, { scroll = true } = {}) {
+  if (!state.items.length) return;
+  const next = Math.max(0, Math.min(state.items.length - 1, idx));
+  if (next === state.selectedIndex && elBody.querySelector('.selected')) return;
+  elBody.querySelectorAll('.selected').forEach((el) => el.classList.remove('selected'));
+  state.selectedIndex = next;
+  const el = elBody.querySelector(`[data-idx="${next}"]`);
+  if (el) {
+    el.classList.add('selected');
+    if (scroll) el.scrollIntoView({ block: 'nearest' });
+  }
+}
+
 function updateFooter() {
   if (state.tab === 'files') {
-    elFooterHints.innerHTML = '<span><kbd>Enter</kbd> 打开</span><span><kbd>Ctrl+Enter</kbd> 定位文件夹</span><span>按住可拖进微信/浏览器</span><span><kbd>Esc</kbd> 关闭</span>';
+    elFooterHints.innerHTML = '<span><kbd>↵</kbd> 打开</span><span><kbd>Ctrl+↵</kbd> 定位</span><span>可直接拖出</span>';
   } else if (state.tab === 'clipboard') {
-    elFooterHints.innerHTML = '<span><kbd>Enter</kbd> 复制</span><span><kbd>Shift+Enter</kbd> 洗白</span><span><kbd>Tab</kbd> 切换</span><span><kbd>Esc</kbd> 关闭</span>';
+    elFooterHints.innerHTML = '<span><kbd>↵</kbd> 复制</span><span><kbd>⇧↵</kbd> 洗干净</span><span><kbd>空格</kbd> 多选</span>';
   } else {
-    elFooterHints.innerHTML = '<span><kbd>Enter</kbd> 切窗/启动</span><span>输入 <kbd>f </kbd> 搜最近文件</span><span><kbd>Tab</kbd> 切换</span><span><kbd>Esc</kbd> 关闭</span>';
+    elFooterHints.innerHTML = '<span><kbd>↵</kbd> 打开</span><span><kbd>f␣</kbd> 搜文件</span><span><kbd>Tab</kbd> 切换</span>';
   }
 }
 
@@ -175,7 +197,7 @@ function setTab(tab) {
   elRefresh.style.display = state.tab === 'launch' ? 'inline-block' : 'none';
   elQuery.placeholder =
     state.tab === 'launch'
-      ? '拼音搜软件/窗口、算式、20m 关火、喝水、常亮…'
+      ? '搜软件、窗口，或输入 3*7、20m 关火、喝水…'
       : state.tab === 'clipboard'
         ? '搜索剪贴板历史（300 条）…'
         : '搜索桌面/下载/最近打开的文件…';
@@ -278,39 +300,40 @@ function renderClipRow(clip, idx) {
   let thumbHtml = ''; let mainHtml = '';
   if (clip.kind === 'image' && clip.storedName) {
     thumbHtml = `<img class="clip-thumb" src="${esc(clip.thumbnail)}" alt="" loading="lazy" />`;
-    mainHtml = `<div class="row-title">${esc(clip.fileName || '剪贴板图片')}</div><div class="row-meta">${formatBytes(clip.size)} · ${formatRelative(clip.createdAt)} · 可拖出</div>`;
+    mainHtml = `<div class="row-title">${esc(clip.fileName || '剪贴板图片')}</div><div class="row-meta">${formatBytes(clip.size)} · ${formatRelative(clip.createdAt)}</div>`;
   } else if (clip.kind === 'file') {
     thumbHtml = `<div class="clip-kind-icon">文件</div>`;
-    mainHtml = `<div class="row-title">${esc(clip.fileName || '文件')}</div><div class="row-meta">${formatBytes(clip.size)} · ${formatRelative(clip.createdAt)} · 可拖出</div>`;
+    mainHtml = `<div class="row-title">${esc(clip.fileName || '文件')}</div><div class="row-meta">${formatBytes(clip.size)} · ${formatRelative(clip.createdAt)}</div>`;
   } else {
     thumbHtml = `<div class="clip-kind-icon">T</div>`;
     mainHtml = `<div class="clip-preview">${esc(clip.text || '')}</div><div class="row-meta">${(clip.text || '').length} 字 · ${formatRelative(clip.createdAt)}</div>`;
   }
-  const pickHtml = state.tab === 'clipboard' && clip.kind === 'text'
-    ? `<button type="button" class="pick-badge ${isPicked ? 'on' : ''}" data-act="pick" data-id="${esc(clip.id)}" title="多选合并">${isPicked ? pickOrder + 1 : ''}</button>`
+  const pickHtml = state.tab === 'clipboard'
+    ? clip.kind === 'text'
+      ? `<button type="button" class="pick-badge ${isPicked ? 'on' : ''}" data-act="pick" data-id="${esc(clip.id)}" title="多选合并">${isPicked ? pickOrder + 1 : ''}</button>`
+      : `<span class="pick-spacer" aria-hidden="true"></span>`
     : '';
   return `<div class="row ${isSel ? 'selected' : ''} ${isPicked ? 'multi-picked' : ''}" data-idx="${idx}" ${draggable ? `draggable="true" data-drag-clip="${esc(clip.id)}"` : ''}>
     ${pickHtml}${thumbHtml}<div class="row-main">${mainHtml}</div>
     ${clip.pinned ? `<span class="tag pinned">置顶</span>` : ''}
     <div class="row-actions">
       ${clip.kind === 'image' ? `<button class="act-btn" data-act="pin-img" data-id="${esc(clip.id)}" type="button">贴屏</button>` : ''}
-      ${clip.kind === 'text' ? `<button class="act-btn" data-act="clean" data-id="${esc(clip.id)}" type="button">洗白</button>` : ''}
+      ${clip.kind === 'text' ? `<button class="act-btn" data-act="clean" data-id="${esc(clip.id)}" type="button">洗干净</button>` : ''}
       <button class="act-btn" data-act="pin" data-id="${esc(clip.id)}" data-pinned="${clip.pinned ? '1' : '0'}" type="button">${clip.pinned ? '取消' : '置顶'}</button>
       <button class="act-btn danger" data-act="del" data-id="${esc(clip.id)}" type="button">删</button>
     </div>
   </div>`;
 }
 
-function renderFileRow(f, idx) {
+function renderFileRow(f, idx, hlQ = '') {
   const isSel = idx === state.selectedIndex;
   const iconHtml = f.icon ? `<img class="app-icon" src="${f.icon}" alt="" />` : `<div class="app-icon">文</div>`;
   return `<div class="row ${isSel ? 'selected' : ''}" data-idx="${idx}" draggable="true" data-drag-file="${esc(f.path)}">
     ${iconHtml}
     <div class="row-main">
-      <div class="row-title">${esc(f.name)}</div>
+      <div class="row-title">${hl(f.name, hlQ)}</div>
       <div class="row-meta">${esc(f.dirName)} · ${formatBytes(f.size)} · ${formatRelative(f.mtimeMs)}</div>
     </div>
-    <span class="tag">可拖出</span>
   </div>`;
 }
 
@@ -318,6 +341,8 @@ function render() {
   elClipCount.textContent = String(state.clips.length);
   state.items = buildItems();
   if (state.selectedIndex >= state.items.length) state.selectedIndex = Math.max(0, state.items.length - 1);
+  const rawQ = state.query.trim().toLowerCase();
+  const hlQ = state.tab === 'launch' && rawQ.startsWith('f ') ? rawQ.slice(2).trim() : rawQ;
 
   const showMerge = state.tab === 'clipboard' && state.selectedIds.length > 0;
   elMergeBar.classList.toggle('hidden', !showMerge);
@@ -331,20 +356,21 @@ function render() {
   let html = '';
   if (state.tab === 'launch') {
     state.items.forEach((it, idx) => {
+      const selCls = idx === state.selectedIndex ? ' selected' : '';
       if (it.kind === 'calc') {
-        html += `<div class="action-card" data-idx="${idx}"><span class="action-val">= ${esc(it.value)}</span><span class="action-hint">回车复制</span></div>`;
+        html += `<div class="action-card${selCls}" data-idx="${idx}"><span class="action-val">= ${esc(it.value)}</span><span class="action-hint">回车复制</span></div>`;
       } else if (it.kind === 'quickReminder') {
-        html += `<div class="action-card warn" data-idx="${idx}"><span class="action-val">⏰ ${esc(it.rem.label)}</span><span class="action-hint">回车设好提醒</span></div>`;
+        html += `<div class="action-card warn${selCls}" data-idx="${idx}"><span class="action-val">${esc(it.rem.label)}</span><span class="action-hint">回车设好提醒</span></div>`;
       } else if (it.kind === 'cmdWater') {
-        html += `<div class="action-card success" data-idx="${idx}"><span class="action-val">喝水打卡 +1 杯</span><span class="action-hint">回车直接记</span></div>`;
+        html += `<div class="action-card success${selCls}" data-idx="${idx}"><span class="action-val">喝水打卡 +1 杯</span><span class="action-hint">回车直接记</span></div>`;
       } else if (it.kind === 'cmdAwake') {
-        html += `<div class="action-card" data-idx="${idx}"><span class="action-val">保持屏幕常亮（当前：${state.keepAwake ? '已开启' : '关闭'}）</span><span class="action-hint">回车切换</span></div>`;
+        html += `<div class="action-card${selCls}" data-idx="${idx}"><span class="action-val">保持屏幕常亮（当前：${state.keepAwake ? '已开启' : '关闭'}）</span><span class="action-hint">回车切换</span></div>`;
       } else if (it.kind === 'cmdPasteFile') {
-        html += `<div class="action-card" data-idx="${idx}"><span class="action-val">剪贴板贴图/文字存为文件</span><span class="action-hint">回车存入当前文件夹/桌面</span></div>`;
+        html += `<div class="action-card${selCls}" data-idx="${idx}"><span class="action-val">剪贴板贴图/文字存为文件</span><span class="action-hint">回车存入当前文件夹/桌面</span></div>`;
       } else if (it.kind === 'cmdPinImage') {
-        html += `<div class="action-card" data-idx="${idx}"><span class="action-val">剪贴板图片悬浮贴屏</span><span class="action-hint">回车置顶显示</span></div>`;
+        html += `<div class="action-card${selCls}" data-idx="${idx}"><span class="action-val">剪贴板图片悬浮贴屏</span><span class="action-hint">回车置顶显示</span></div>`;
       } else if (it.kind === 'cmdRescue') {
-        html += `<div class="action-card warn" data-idx="${idx}"><span class="action-val">救援所有跑飞/屏幕外窗口</span><span class="action-hint">回车一键拉回</span></div>`;
+        html += `<div class="action-card warn${selCls}" data-idx="${idx}"><span class="action-val">救援所有跑飞/屏幕外窗口</span><span class="action-hint">回车一键拉回</span></div>`;
       }
     });
 
@@ -355,7 +381,7 @@ function render() {
         const w = it.win;
         const iconHtml = w.icon ? `<img class="app-icon" src="${w.icon}" alt="" />` : `<div class="app-icon">窗</div>`;
         html += `<div class="row ${idx === state.selectedIndex ? 'selected' : ''}" data-idx="${idx}">
-          ${iconHtml}<div class="row-main"><div class="row-title">${esc(w.title)}</div></div>
+          ${iconHtml}<div class="row-main"><div class="row-title">${hl(w.title, hlQ)}</div></div>
           ${w.isTopmost ? '<span class="tag desktop">置顶</span>' : ''}
           ${w.offscreen ? '<span class="tag pinned">屏幕外</span>' : ''}
           <span class="tag win">${w.minimized ? '最小化' : '窗口'}</span>
@@ -371,7 +397,7 @@ function render() {
     if (modEntries.length > 0) {
       html += `<div class="section-label">工具箱</div><div class="chips">`;
       for (const { it, idx } of modEntries) {
-        html += `<button type="button" class="chip ${idx === state.selectedIndex ? 'selected' : ''}" data-idx="${idx}">${esc(it.module.name)}</button>`;
+        html += `<button type="button" class="chip ${idx === state.selectedIndex ? 'selected' : ''}" data-idx="${idx}">${hl(it.module.name, hlQ)}</button>`;
       }
       html += `</div>`;
     }
@@ -383,7 +409,7 @@ function render() {
         const a = it.app;
         const iconHtml = a.icon ? `<img class="app-icon" src="${a.icon}" alt="" />` : `<div class="app-icon">${esc((a.name || '?')[0])}</div>`;
         html += `<div class="row ${idx === state.selectedIndex ? 'selected' : ''}" data-idx="${idx}">
-          ${iconHtml}<div class="row-main"><div class="row-title">${esc(a.name)}</div></div>
+          ${iconHtml}<div class="row-main"><div class="row-title">${hl(a.name, hlQ)}</div></div>
           <span class="tag ${a.source === 'desktop' ? 'desktop' : ''}">${a.source === 'desktop' ? '桌面' : '应用'}</span>
         </div>`;
       }
@@ -392,7 +418,7 @@ function render() {
     const fileEntries = state.items.map((it, idx) => ({ it, idx })).filter((x) => x.it.kind === 'file');
     if (fileEntries.length > 0) {
       html += `<div class="section-label">最近文件</div>`;
-      for (const { it, idx } of fileEntries) html += renderFileRow(it.file, idx);
+      for (const { it, idx } of fileEntries) html += renderFileRow(it.file, idx, hlQ);
     }
 
     const clipEntries = state.items.map((it, idx) => ({ it, idx })).filter((x) => x.it.kind === 'clip');
@@ -403,7 +429,7 @@ function render() {
   } else if (state.tab === 'clipboard') {
     state.items.forEach((it, idx) => { html += renderClipRow(it.clip, idx); });
   } else {
-    state.items.forEach((it, idx) => { html += renderFileRow(it.file, idx); });
+    state.items.forEach((it, idx) => { html += renderFileRow(it.file, idx, hlQ); });
   }
 
   elBody.innerHTML = html;
@@ -487,6 +513,13 @@ elBody.addEventListener('dragstart', (e) => {
   }
 });
 
+elBody.addEventListener('mousemove', (e) => {
+  const row = e.target.closest('[data-idx]');
+  if (!row) return;
+  const idx = Number(row.dataset.idx);
+  if (idx !== state.selectedIndex) setSelected(idx, { scroll: false });
+});
+
 elBody.addEventListener('click', async (e) => {
   const actBtn = e.target.closest('[data-act]');
   if (actBtn) {
@@ -563,10 +596,16 @@ window.addEventListener('keydown', (e) => {
     }
   } else if (e.key === 'ArrowDown') {
     e.preventDefault();
-    if (state.items.length > 0) { state.selectedIndex = (state.selectedIndex + 1) % state.items.length; render(); }
+    if (state.items.length > 0) setSelected((state.selectedIndex + 1) % state.items.length);
   } else if (e.key === 'ArrowUp') {
     e.preventDefault();
-    if (state.items.length > 0) { state.selectedIndex = (state.selectedIndex - 1 + state.items.length) % state.items.length; render(); }
+    if (state.items.length > 0) setSelected((state.selectedIndex - 1 + state.items.length) % state.items.length);
+  } else if (e.key === 'PageDown') {
+    e.preventDefault();
+    if (state.items.length > 0) setSelected(state.selectedIndex + 5);
+  } else if (e.key === 'PageUp') {
+    e.preventDefault();
+    if (state.items.length > 0) setSelected(state.selectedIndex - 5);
   } else if (e.key === 'Enter') {
     e.preventDefault();
     executeItem(state.selectedIndex, { clean: e.shiftKey, ctrl: e.ctrlKey || e.metaKey });
@@ -582,6 +621,11 @@ window.launcherApi.onOpen((payload) => {
   state.query = '';
   elQuery.value = '';
   setTab(payload.tab);
+  if (elPanel) {
+    elPanel.classList.remove('enter');
+    void elPanel.offsetWidth;
+    elPanel.classList.add('enter');
+  }
   requestAnimationFrame(() => elQuery.focus());
 });
 

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Monitor, Moon, QrCode, Settings, Sun } from 'lucide-react';
+import { QrCode, Settings } from 'lucide-react';
 import { api } from './api';
 import { getTodayKey } from './lib/format';
 import { playGentleChime } from './lib/sound';
@@ -99,6 +99,7 @@ export function App() {
 
   const dragCounterRef = useRef(0);
   const toastSeqRef = useRef(1);
+  const mainRef = useRef<HTMLElement>(null);
   const remindersRef = useRef(reminders);
   const waterLogsRef = useRef(waterLogs);
   const settingsRef = useRef(settings);
@@ -168,6 +169,10 @@ export function App() {
   const cycleTheme = useCallback(() => {
     setTheme((prev) => (prev === 'system' ? 'light' : prev === 'light' ? 'dark' : 'system'));
   }, []);
+
+  useEffect(() => {
+    mainRef.current?.scrollTo({ top: 0 });
+  }, [activeModule]);
 
   const handleUploadFiles = useCallback(
     async (files: File[]) => {
@@ -410,8 +415,6 @@ export function App() {
     return count;
   }, [reminders, today]);
 
-  const ThemeIcon = theme === 'light' ? Sun : theme === 'dark' ? Moon : Monitor;
-
   const handleCheckin = async (reminderId: string, slotKey: string, done: boolean) => {
     dispatchReminder({ kind: 'checkin', reminderId, slotKey, done });
   };
@@ -474,7 +477,6 @@ export function App() {
         activeModule={activeModule}
         onSelect={setActiveModule}
         pendingCount={pendingCount}
-        clipCount={clips.length}
         theme={theme}
         onCycleTheme={cycleTheme}
         onOpenQr={handleOpenQr}
@@ -512,13 +514,12 @@ export function App() {
             )}
           </div>
           <div className="flex items-center gap-1 shrink-0">
-            <button type="button" onClick={handleOpenQr} className="fluent-btn fluent-btn-ghost w-9 h-9"><QrCode size={18} /></button>
-            <button type="button" onClick={cycleTheme} className="fluent-btn fluent-btn-ghost w-9 h-9"><ThemeIcon size={18} /></button>
-            <button type="button" onClick={() => setSettingsOpen(true)} className="fluent-btn fluent-btn-ghost w-9 h-9"><Settings size={18} /></button>
+            <button type="button" onClick={handleOpenQr} aria-label="手机扫码连接" title="手机扫码连接" className="fluent-btn fluent-btn-ghost w-9 h-9"><QrCode size={18} /></button>
+            <button type="button" onClick={() => setSettingsOpen(true)} aria-label="设置" title="设置" className="fluent-btn fluent-btn-ghost w-9 h-9"><Settings size={18} /></button>
           </div>
         </header>
 
-        <main className="flex-1 overflow-y-auto px-4 sm:px-6 md:px-8 pt-5 pb-[88px] md:pb-10">
+        <main ref={mainRef} className="flex-1 overflow-y-auto px-4 sm:px-6 md:px-8 pt-5 pb-[88px] md:pb-10">
           <div className="max-w-5xl mx-auto">
             {activeModule === 'reminders' && (
               <RemindersView

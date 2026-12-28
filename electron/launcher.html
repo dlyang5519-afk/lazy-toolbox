@@ -16,7 +16,7 @@
               <circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line>
             </svg>
           </span>
-          <input id="query" class="search-input" type="text" autocomplete="off" spellcheck="false" placeholder="拼音搜软件/窗口、算式、20m 关火、喝水、常亮…" />
+          <input id="query" class="search-input" type="text" autocomplete="off" spellcheck="false" placeholder="搜软件、窗口，或输入 3*7、20m 关火、喝水…" />
           <div class="seg" role="tablist">
             <button id="tab-launch" class="seg-btn active" type="button" role="tab">快启</button>
             <button id="tab-clipboard" class="seg-btn" type="button" role="tab">
@@ -31,7 +31,6 @@
           <button class="pill" data-filter="text" type="button">文本</button>
           <button class="pill" data-filter="image" type="button">图片</button>
           <button class="pill" data-filter="pinned" type="button">置顶</button>
-          <span style="margin-left:auto;font-size:11px;color:var(--muted);">点左侧序号多选合并 · 图片可直拖</span>
         </div>
 
         <div id="inline-toast" class="toast-inline hidden"></div>
@@ -41,7 +40,7 @@
           <span id="merge-label">已选 0 条文本</span>
           <div style="display:flex;gap:6px;">
             <button id="merge-clear" class="act-btn" type="button">清空</button>
-            <button id="merge-copy" class="act-btn" style="border-color:var(--selected-border);color:var(--accent);font-weight:600;" type="button">合并复制 (Enter)</button>
+            <button id="merge-copy" class="act-btn primary" type="button">合并复制 (↵)</button>
           </div>
         </div>
 

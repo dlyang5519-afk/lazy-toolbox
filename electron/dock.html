@@ -20,7 +20,11 @@
       <div id="panel" class="panel">
         <div id="dragHeader" class="header">
           <div class="header-title">
-            <span class="grip"></span>
+            <svg class="grip" width="12" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <circle cx="9" cy="5" r="1.4"/><circle cx="15" cy="5" r="1.4"/>
+              <circle cx="9" cy="12" r="1.4"/><circle cx="15" cy="12" r="1.4"/>
+              <circle cx="9" cy="19" r="1.4"/><circle cx="15" cy="19" r="1.4"/>
+            </svg>
             <span id="headerTitle">懒人浮窗</span>
           </div>
           <div class="header-actions" id="headerActions">
@@ -37,7 +41,7 @@
         </div>
 
         <div id="customizePanel">
-          <div class="cust-label">显示卡片（自选）</div>
+          <div class="cust-label">显示卡片</div>
           <div class="chip-row" id="widgetChips"></div>
           <div class="cust-grid">
             <span style="color: var(--text-2)">贴边位置</span>

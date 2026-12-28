@@ -140,7 +140,9 @@ export function SoftwareHubView({
             className="fluent-btn h-9 px-3 text-[13px] border"
             style={{
               backgroundColor: settings.useMirror ? 'var(--accent-soft)' : 'var(--bg-surface)',
-              borderColor: settings.useMirror ? 'var(--accent)' : 'var(--border-hairline)',
+              borderColor: settings.useMirror
+                ? 'color-mix(in srgb, var(--accent) 42%, var(--border-hairline))'
+                : 'var(--border-hairline)',
               color: settings.useMirror ? 'var(--accent)' : 'var(--text-secondary)',
             }}
             title="开启后下载 GitHub 安装包会走国内加速镜像"
@@ -160,7 +162,7 @@ export function SoftwareHubView({
           <button
             type="button"
             onClick={() => setAddOpen(true)}
-            className="fluent-btn fluent-btn-primary h-9 px-3.5 text-[13px]"
+            className="fluent-btn fluent-btn-secondary h-9 px-3.5 text-[13px]"
           >
             <Plus size={15} />
             添加
@@ -205,8 +207,8 @@ export function SoftwareHubView({
                       <span
                         className="px-2 py-0.5 rounded-md text-[11px] font-medium tabular-nums shrink-0"
                         style={{
-                          backgroundColor: 'var(--accent-soft)',
-                          color: 'var(--accent)',
+                          backgroundColor: 'var(--bg-subtle)',
+                          color: 'var(--text-muted)',
                         }}
                       >
                         {release.tagName}
@@ -269,7 +271,7 @@ export function SoftwareHubView({
                     href={winUrl}
                     target="_blank"
                     rel="noreferrer"
-                    className="fluent-btn fluent-btn-primary h-9 px-3.5 text-[13px] no-underline flex-1 min-w-[140px]"
+                    className="fluent-btn fluent-btn-secondary h-9 px-3.5 text-[13px] no-underline flex-1 min-w-[140px]"
                   >
                     <Download size={14} />
                     {hasDirectAsset

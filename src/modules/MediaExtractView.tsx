@@ -319,12 +319,19 @@ export function MediaExtractView({
           </h1>
           <InfoTip text="复用本机 FFmpeg 零会员免费处理；离线时提取音频自动回退浏览器 WAV" />
           <span
-            className="text-[11.5px] font-medium px-2 py-0.5 rounded-full"
+            className="inline-flex items-center text-[11.5px] font-medium px-2 py-0.5 rounded-full"
             style={{
-              backgroundColor: useServerFfmpeg ? 'var(--success-soft)' : 'var(--bg-subtle)',
-              color: useServerFfmpeg ? 'var(--success)' : 'var(--text-muted)',
+              backgroundColor: 'var(--bg-subtle)',
+              color: 'var(--text-secondary)',
             }}
           >
+            {useServerFfmpeg && (
+              <span
+                aria-hidden="true"
+                className="inline-block w-1.5 h-1.5 rounded-full mr-1.5 align-middle"
+                style={{ backgroundColor: 'var(--success)' }}
+              />
+            )}
             {useServerFfmpeg ? '本地 FFmpeg' : '离线/轻模式'}
           </span>
         </div>
@@ -469,7 +476,7 @@ export function MediaExtractView({
               else processAudioFiles(files);
             }
           }}
-          className="fluent-card border-2 border-dashed p-8 flex flex-col items-center justify-center gap-2.5 cursor-pointer transition-colors"
+          className="w-full py-10 px-4 rounded-2xl border-2 border-dashed flex flex-col items-center justify-center gap-2.5 cursor-pointer transition-colors"
           style={{
             borderColor: isDragging ? 'var(--accent)' : 'var(--border-strong)',
             backgroundColor: isDragging ? 'var(--accent-soft)' : 'var(--bg-surface)',
@@ -490,10 +497,10 @@ export function MediaExtractView({
               e.target.value = '';
             }}
           />
-          <div className="w-11 h-11 rounded-xl flex items-center justify-center" style={{ backgroundColor: 'var(--accent-soft)', color: 'var(--accent)' }}>
+          <div className="w-11 h-11 rounded-xl flex items-center justify-center" style={{ backgroundColor: 'var(--bg-subtle)', color: 'var(--accent)' }}>
             {tab === 'video' ? <Film size={21} /> : <Upload size={21} />}
           </div>
-          <div className="text-[14px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+          <div className="text-[14.5px] font-medium" style={{ color: 'var(--text-primary)' }}>
             {tab === 'video' ? '点击或拖入大视频（最大 1GB）' : '点击或拖入视频 / 音频文件'}
           </div>
         </div>
@@ -514,11 +521,13 @@ export function MediaExtractView({
             <button
               type="button"
               onClick={() => gifInputRef.current?.click()}
-              className="w-full py-10 rounded-xl border-2 border-dashed flex flex-col items-center justify-center gap-2 cursor-pointer"
-              style={{ borderColor: 'var(--border-strong)', backgroundColor: 'var(--bg-subtle)' }}
+              className="w-full py-10 px-4 rounded-2xl border-2 border-dashed flex flex-col items-center justify-center gap-2.5 cursor-pointer transition-colors"
+              style={{ borderColor: 'var(--border-strong)', backgroundColor: 'var(--bg-surface)' }}
             >
-              <Smile size={24} style={{ color: 'var(--accent)' }} />
-              <div className="text-[14px] font-medium" style={{ color: 'var(--text-primary)' }}>
+              <div className="w-11 h-11 rounded-xl flex items-center justify-center" style={{ backgroundColor: 'var(--bg-subtle)', color: 'var(--accent)' }}>
+                <Smile size={21} />
+              </div>
+              <div className="text-[14.5px] font-medium" style={{ color: 'var(--text-primary)' }}>
                 选一个短视频，截几秒变微信表情包
               </div>
             </button>

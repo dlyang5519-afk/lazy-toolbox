@@ -1,7 +1,7 @@
 {
   "name": "lazy-toolbox",
   "private": true,
-  "version": "1.1.1",
+  "version": "1.1.2",
   "type": "module",
   "description": "个人跨端懒人工具箱 - 局域网本地运行、Windows 11 原生融系统风格",
   "scripts": {

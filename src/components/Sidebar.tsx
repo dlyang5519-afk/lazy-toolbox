@@ -6,7 +6,6 @@ interface SidebarProps {
   activeModule: ModuleId;
   onSelect: (id: ModuleId) => void;
   pendingCount: number;
-  clipCount: number;
   theme: ThemePreference;
   onCycleTheme: () => void;
   onOpenQr: () => void;
@@ -17,7 +16,6 @@ export function Sidebar({
   activeModule,
   onSelect,
   pendingCount,
-  clipCount,
   theme,
   onCycleTheme,
   onOpenQr,
@@ -59,12 +57,7 @@ export function Sidebar({
         {TOOLBOX_MODULES.map((mod) => {
           const Icon = mod.icon;
           const active = activeModule === mod.id;
-          const badge =
-            mod.id === 'reminders' && pendingCount > 0
-              ? pendingCount
-              : mod.id === 'clipboard' && clipCount > 0
-                ? clipCount
-                : 0;
+          const badge = mod.id === 'reminders' && pendingCount > 0 ? pendingCount : 0;
 
           return (
             <button
@@ -72,13 +65,11 @@ export function Sidebar({
               type="button"
               onClick={() => onSelect(mod.id)}
               aria-current={active ? 'page' : undefined}
-              className="relative w-full h-10 px-3 rounded-[8px] flex items-center gap-3 text-[13.5px] cursor-pointer transition-colors"
+              className={`relative w-full h-10 px-3 rounded-[8px] flex items-center gap-3 text-[13.5px] cursor-pointer transition-colors border border-transparent ${active ? '' : 'hover:bg-[var(--nav-hover)]'}`}
               style={{
-                backgroundColor: active ? 'var(--bg-surface)' : 'transparent',
+                backgroundColor: active ? 'var(--nav-active)' : undefined,
                 color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
                 fontWeight: active ? 600 : 500,
-                boxShadow: active ? 'var(--shadow-card)' : 'none',
-                border: active ? '1px solid var(--border-hairline)' : '1px solid transparent',
               }}
             >
               {active && (
@@ -98,8 +89,8 @@ export function Sidebar({
                 <span
                   className="tabular-nums text-[11px] font-semibold px-1.5 py-0.5 rounded-full leading-none"
                   style={{
-                    backgroundColor: mod.id === 'reminders' ? 'var(--warn-soft)' : 'var(--bg-subtle)',
-                    color: mod.id === 'reminders' ? 'var(--warn)' : 'var(--text-muted)',
+                    backgroundColor: 'var(--warn-soft)',
+                    color: 'var(--warn)',
                   }}
                 >
                   {badge > 99 ? '99+' : badge}

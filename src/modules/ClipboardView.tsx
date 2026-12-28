@@ -641,8 +641,12 @@ export function ClipboardView({
                       </span>
                     )}
                     <span>{formatRelativeTime(clip.createdAt)}</span>
-                    <span>·</span>
-                    <span>{clip.pinned ? '永久保留' : formatDaysUntilExpiry(clip.expiresAt)}</span>
+                    {!clip.pinned && clip.expiresAt - Date.now() < 48 * 3600e3 && (
+                      <>
+                        <span>·</span>
+                        <span style={{ color: 'var(--warn)' }}>{formatDaysUntilExpiry(clip.expiresAt)}</span>
+                      </>
+                    )}
                   </div>
                   <div className="flex items-center gap-0.5 shrink-0">
                     <button
@@ -650,6 +654,8 @@ export function ClipboardView({
                       onClick={() => onUpdateClip(clip.id, { pinned: !clip.pinned })}
                       className="fluent-btn fluent-btn-ghost w-8 h-8"
                       style={{ color: clip.pinned ? 'var(--accent)' : undefined }}
+                      aria-label={clip.pinned ? '取消置顶' : '置顶'}
+                      title={clip.pinned ? '取消置顶' : '置顶'}
                     >
                       <Pin size={14} />
                     </button>
@@ -657,6 +663,8 @@ export function ClipboardView({
                       type="button"
                       onClick={() => onDeleteClip(clip.id)}
                       className="fluent-btn fluent-btn-ghost w-8 h-8"
+                      aria-label="删除"
+                      title="删除"
                     >
                       <Trash2 size={14} />
                     </button>

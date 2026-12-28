@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Bell,
   CalendarClock,
@@ -47,9 +47,33 @@ export function RemindersView({
 }: RemindersViewProps) {
   const [quickText, setQuickText] = useState('');
   const [sendingQuick, setSendingQuick] = useState(false);
-  const [showRules, setShowRules] = useState(true);
+  const [showRules, setShowRules] = useState(() => {
+    try {
+      return localStorage.getItem('lazybox.rulesOpen') === '1';
+    } catch {
+      return false;
+    }
+  });
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<Reminder | null>(null);
+  const [nowTs, setNowTs] = useState(() => Date.now());
+
+  useEffect(() => {
+    const t = setInterval(() => setNowTs(Date.now()), 60000);
+    return () => clearInterval(t);
+  }, []);
+
+  const toggleRules = () => {
+    setShowRules((v) => {
+      const next = !v;
+      try {
+        localStorage.setItem('lazybox.rulesOpen', next ? '1' : '0');
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
 
   const todayKey = getTodayKey();
   const cupsToday = waterLogs[todayKey] || 0;
@@ -95,6 +119,27 @@ export function RemindersView({
     }
   };
 
+  const nextSlotKey = useMemo(() => {
+    const first = todayMedSlots.find((s) => !s.doneAt);
+    return first ? `${first.rem.id}_${first.slotKey}` : null;
+  }, [todayMedSlots]);
+
+  const formatSlotDelta = (hhmm: string) => {
+    const [hh, mm] = hhmm.split(':').map(Number);
+    if (!Number.isFinite(hh) || !Number.isFinite(mm)) return '';
+    const target = new Date(nowTs);
+    target.setHours(hh, mm, 0, 0);
+    const diffMin = Math.round((target.getTime() - nowTs) / 60000);
+    const abs = Math.abs(diffMin);
+    if (abs < 1) return '就是现在';
+    const dur = abs >= 60
+      ? (abs % 60 === 0 ? `${Math.floor(abs / 60)} 小时` : `${Math.floor(abs / 60)} 小时 ${abs % 60} 分`)
+      : `${abs} 分钟`;
+    return diffMin > 0 ? `还有 ${dur}` : `已过 ${dur}`;
+  };
+
+  const enabledRulesCount = useMemo(() => reminders.filter((r) => r.enabled).length, [reminders]);
+
   const waterGoal = Number(waterReminder?.dailyGoal) || 8;
   const waterPct = Math.min(100, Math.round((cupsToday / Math.max(waterGoal, 1)) * 100));
 
@@ -120,10 +165,12 @@ export function RemindersView({
           <button
             type="button"
             onClick={onTestNotify}
-            className="fluent-btn fluent-btn-secondary h-9 px-3 text-[13px]"
+            aria-label="试响一下提醒"
+            title="试响一下提醒"
+            className="fluent-btn fluent-btn-ghost h-9 px-2.5 sm:px-3 text-[13px]"
           >
-            <Bell size={14} />
-            试响一下
+            <Bell size={15} />
+            <span className="hidden sm:inline">试响一下</span>
           </button>
           <button
             type="button"
@@ -131,7 +178,7 @@ export function RemindersView({
               setEditing(null);
               setModalOpen(true);
             }}
-            className="fluent-btn fluent-btn-primary h-9 px-3.5 text-[13px]"
+            className="fluent-btn fluent-btn-secondary h-9 px-3.5 text-[13px]"
           >
             <Plus size={15} />
             新建
@@ -205,24 +252,39 @@ export function RemindersView({
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             {todayMedSlots.map(({ rem, time, slotKey, doneAt }) => {
               const isDone = Boolean(doneAt);
+              const itemKey = `${rem.id}_${slotKey}`;
+              const isNext = !isDone && itemKey === nextSlotKey;
+              const deltaText = isNext ? formatSlotDelta(time) : '';
               return (
                 <button
-                  key={`${rem.id}_${slotKey}`}
+                  key={itemKey}
                   type="button"
                   onClick={() => onCheckin(rem.id, slotKey, !isDone)}
-                  className="fluent-card p-4 text-left flex items-center gap-4 cursor-pointer transition-transform hover:border-[var(--border-strong)] active:scale-[0.99] min-h-[76px]"
+                  className="fluent-card p-3.5 sm:p-4 text-left flex items-center gap-3.5 sm:gap-4 cursor-pointer transition-transform hover:border-[var(--border-strong)] active:scale-[0.99] min-h-[68px] sm:min-h-[76px]"
                   style={{
                     backgroundColor: isDone
                       ? 'color-mix(in srgb, var(--success) 7%, var(--bg-surface))'
                       : 'var(--bg-surface)',
-                    borderColor: isDone ? 'var(--success-soft)' : undefined,
+                    borderColor: isDone
+                      ? 'var(--success-soft)'
+                      : isNext
+                        ? 'color-mix(in srgb, var(--accent) 45%, var(--border-hairline))'
+                        : undefined,
                   }}
                 >
                   <div
-                    className="w-12 h-12 rounded-xl shrink-0 flex items-center justify-center transition-colors"
+                    className="w-11 h-11 sm:w-12 sm:h-12 rounded-xl shrink-0 flex items-center justify-center transition-colors"
                     style={{
-                      backgroundColor: isDone ? 'var(--success-soft)' : 'var(--accent-soft)',
-                      color: isDone ? 'var(--success)' : 'var(--accent)',
+                      backgroundColor: isDone
+                        ? 'var(--success-soft)'
+                        : isNext
+                          ? 'var(--accent)'
+                          : 'var(--bg-subtle)',
+                      color: isDone
+                        ? 'var(--success)'
+                        : isNext
+                          ? 'var(--accent-fg)'
+                          : 'var(--text-secondary)',
                     }}
                   >
                     {isDone ? <Check size={22} strokeWidth={2.5} /> : <Pill size={20} />}
@@ -246,8 +308,20 @@ export function RemindersView({
                         {rem.title}
                       </span>
                     </div>
-                    <div className="text-[12px] mt-1.5 truncate" style={{ color: isDone ? 'var(--success)' : 'var(--text-muted)' }}>
-                      {isDone ? `已服 · ${formatHM(doneAt!)}（再点可撤销）` : rem.note || '轻点一下打卡确认'}
+                    <div
+                      className="text-[12px] mt-1.5 truncate tabular-nums"
+                      style={{ color: isDone ? 'var(--success)' : 'var(--text-muted)' }}
+                    >
+                      {isDone ? (
+                        `已服 · ${formatHM(doneAt!)} · 再点撤销`
+                      ) : isNext ? (
+                        <>
+                          <span className="font-medium" style={{ color: 'var(--accent)' }}>{deltaText}</span>
+                          {rem.note ? ` · ${rem.note}` : ''}
+                        </>
+                      ) : (
+                        rem.note || '轻点打卡'
+                      )}
                     </div>
                   </div>
                 </button>
@@ -290,18 +364,34 @@ export function RemindersView({
             </div>
           </div>
 
-          <div
-            className="h-2 rounded-full overflow-hidden"
-            style={{ backgroundColor: 'var(--bg-subtle)' }}
-          >
+          {waterGoal <= 12 ? (
+            <div className="flex gap-1" role="progressbar" aria-valuenow={cupsToday} aria-valuemin={0} aria-valuemax={waterGoal}>
+              {Array.from({ length: waterGoal }, (_, i) => (
+                <div
+                  key={i}
+                  className="h-2 flex-1 rounded-full transition-colors duration-200"
+                  style={{
+                    backgroundColor: i < cupsToday
+                      ? (waterPct >= 100 ? 'var(--success)' : 'var(--accent)')
+                      : 'var(--bg-subtle)',
+                  }}
+                />
+              ))}
+            </div>
+          ) : (
             <div
-              className="h-full rounded-full transition-all duration-300"
-              style={{
-                width: `${waterPct}%`,
-                backgroundColor: waterPct >= 100 ? 'var(--success)' : 'var(--accent)',
-              }}
-            />
-          </div>
+              className="h-2 rounded-full overflow-hidden"
+              style={{ backgroundColor: 'var(--bg-subtle)' }}
+            >
+              <div
+                className="h-full rounded-full transition-all duration-300"
+                style={{
+                  width: `${waterPct}%`,
+                  backgroundColor: waterPct >= 100 ? 'var(--success)' : 'var(--accent)',
+                }}
+              />
+            </div>
+          )}
 
           <div className="flex items-center gap-2">
             <button
@@ -345,17 +435,17 @@ export function RemindersView({
 
           {billReminders.length === 0 ? (
             <div
-              className="flex-1 rounded-xl p-3.5 text-[12.5px] flex items-center justify-between gap-2"
-              style={{ backgroundColor: 'var(--bg-subtle)', color: 'var(--text-muted)' }}
+              className="flex-1 flex items-center justify-center py-3 text-[13px]"
+              style={{ color: 'var(--text-muted)' }}
             >
-              <span>暂无启用的到期提醒</span>
+              <span>暂无到期提醒 · </span>
               <button
                 type="button"
                 onClick={() => {
                   setEditing(null);
                   setModalOpen(true);
                 }}
-                className="font-medium cursor-pointer hover:underline"
+                className="font-medium cursor-pointer hover:underline ml-0.5"
                 style={{ color: 'var(--accent)' }}
               >
                 加一个
@@ -408,11 +498,16 @@ export function RemindersView({
       <section className="fluent-card overflow-hidden">
         <button
           type="button"
-          onClick={() => setShowRules((v) => !v)}
+          onClick={toggleRules}
           className="w-full px-4 py-3 flex items-center justify-between cursor-pointer hover:bg-[var(--bg-subtle)] transition-colors"
         >
-          <span className="text-[13.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
-            全部提醒规则（{reminders.length}）
+          <span className="flex items-center gap-2">
+            <span className="text-[13.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+              全部提醒规则
+            </span>
+            <span className="text-[12px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
+              {enabledRulesCount}/{reminders.length} 启用
+            </span>
           </span>
           {showRules ? (
             <ChevronUp size={16} style={{ color: 'var(--text-muted)' }} />

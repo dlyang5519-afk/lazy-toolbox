@@ -36,11 +36,11 @@ export function MobileTabBar({ activeModule, onSelect, pendingCount }: MobileTab
               {active && (
                 <span
                   aria-hidden="true"
-                  className="absolute top-0 w-7 h-[2.5px] rounded-full"
+                  className="absolute bottom-1 w-4 h-[2.5px] rounded-full"
                   style={{ backgroundColor: 'var(--accent)' }}
                 />
               )}
-              <span className="relative flex items-center justify-center">
+              <span className="relative flex items-center justify-center transition-transform active:scale-95">
                 <Icon size={20} strokeWidth={active ? 2.2 : 1.8} />
                 {mod.id === 'reminders' && pendingCount > 0 && (
                   <span

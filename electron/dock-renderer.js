@@ -65,6 +65,58 @@ let earMoved = false;
 let earDownX = 0;
 let earDownY = 0;
 let headerDragging = false;
+let dragRaf = 0;
+let viewToken = 0;
+const reduceMotion = typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+const pendingCheckinKeys = new Set();
+
+function queueDragMove() {
+  if (dragRaf) return;
+  dragRaf = requestAnimationFrame(() => {
+    dragRaf = 0;
+    api.dragMove();
+  });
+}
+
+// Static Lucide line icons (safe to inject via innerHTML; user text always uses textContent)
+function svgIcon(inner, size = 16) {
+  return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${inner}</svg>`;
+}
+const ICON = {
+  clipboard: svgIcon('<rect width="8" height="4" x="8" y="2" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/>', 15),
+  file: svgIcon('<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/>', 15),
+  folder: svgIcon('<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>', 14),
+  fileSm: svgIcon('<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/>', 14),
+  package: svgIcon('<path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/>', 16),
+  phone: svgIcon('<rect width="14" height="20" x="5" y="2" rx="2"/><path d="M12 18h.01"/>', 16),
+  image: svgIcon('<rect width="18" height="18" x="3" y="3" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.09-3.09a2 2 0 0 0-2.82 0L6 21"/>', 16),
+  film: svgIcon('<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M7 3v18M17 3v18M3 7.5h4M3 12h18M3 16.5h4M17 7.5h4M17 16.5h4"/>', 16),
+  droplet: svgIcon('<path d="M12 22a7 7 0 0 0 7-7c0-2-1-3.9-3-5.5s-3.5-4-4-6.5c-.5 2.5-2 4.9-4 6.5C6 11.1 5 13 5 15a7 7 0 0 0 7 7z"/>', 15),
+  pill: svgIcon('<path d="m10.5 20.5 10-10a4.95 4.95 0 1 0-7-7l-10 10a4.95 4.95 0 1 0 7 7Z"/><path d="m8.5 8.5 7 7"/>', 15),
+  coffee: svgIcon('<path d="M10 2v2M14 2v2M6 2v2"/><path d="M16 8a1 1 0 0 1 1 1v8a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4V9a1 1 0 0 1 1-1h14a4 4 0 1 1 0 8h-1"/>', 15),
+  search: svgIcon('<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>', 16),
+  history: svgIcon('<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/>', 16),
+  fileDown: svgIcon('<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M12 18v-6"/><path d="m9 15 3 3 3-3"/>', 16),
+  pin: svgIcon('<line x1="12" y1="17" x2="12" y2="22"/><path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z"/>', 16),
+  pinSm: svgIcon('<line x1="12" y1="17" x2="12" y2="22"/><path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z"/>', 12),
+  appWindow: svgIcon('<rect x="2" y="4" width="20" height="16" rx="2"/><path d="M10 4v4M2 8h20M6 4v4"/>', 16),
+  clock: svgIcon('<circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/>', 16),
+  check: svgIcon('<path d="M20 6 9 17l-5-5"/>', 15),
+  opacity: svgIcon('<circle cx="12" cy="12" r="10"/><path d="M12 2a10 10 0 0 1 0 20z" fill="currentColor"/>', 16),
+  move: svgIcon('<path d="M5 9l-3 3 3 3M9 5l3-3 3 3M15 19l-3 3-3-3M19 9l3 3-3 3M2 12h20M12 2v20"/>', 16),
+};
+
+function makeTile({ icon, label, active = false, onClick }) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = active ? 'tile on' : 'tile';
+  btn.innerHTML = icon;
+  const span = document.createElement('span');
+  span.textContent = label;
+  btn.appendChild(span);
+  btn.onclick = onClick;
+  return btn;
+}
 
 // ===== Extensible Widget Registry =====
 const DOCK_WIDGET_REGISTRY = [
@@ -116,7 +168,7 @@ const DOCK_WIDGET_REGISTRY = [
         } else {
           const ic = document.createElement('div');
           ic.className = 'clip-icon';
-          ic.textContent = clip.kind === 'file' ? '📄' : '📋';
+          ic.innerHTML = clip.kind === 'file' ? ICON.file : ICON.clipboard;
           row.appendChild(ic);
         }
 
@@ -138,7 +190,7 @@ const DOCK_WIDGET_REGISTRY = [
           pinImgBtn.type = 'button';
           pinImgBtn.className = 'clip-pin-btn';
           pinImgBtn.title = '图片贴屏';
-          pinImgBtn.innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="17" x2="12" y2="22"/><path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z"/></svg>';
+          pinImgBtn.innerHTML = ICON.pinSm;
           pinImgBtn.onclick = (e) => {
             e.stopPropagation();
             api.pinImage(clip.id);
@@ -176,7 +228,13 @@ const DOCK_WIDGET_REGISTRY = [
       wRow.className = 'checkin-row';
       const wMeta = document.createElement('div');
       wMeta.className = 'checkin-meta';
-      wMeta.textContent = `💧 今日喝水 ${state.waterToday} / ${state.waterGoal}`;
+      const wIc = document.createElement('span');
+      wIc.className = 'row-ic accent';
+      wIc.innerHTML = ICON.droplet;
+      const wText = document.createElement('span');
+      wText.textContent = `今日喝水 ${state.waterToday} / ${state.waterGoal}`;
+      wMeta.appendChild(wIc);
+      wMeta.appendChild(wText);
       const wBtn = document.createElement('button');
       wBtn.type = 'button';
       wBtn.className = state.waterFlash ? 'mini-btn ok' : 'mini-btn';
@@ -200,14 +258,39 @@ const DOCK_WIDGET_REGISTRY = [
         mRow.className = 'checkin-row';
         const mMeta = document.createElement('div');
         mMeta.className = 'checkin-meta';
+        const mIc = document.createElement('span');
+        mIc.className = 'row-ic accent';
+        mIc.innerHTML = ICON.pill;
         const mSpan = document.createElement('span');
-        mSpan.textContent = `💊 ${nextMed.title} ${nextMed.time}`;
+        mSpan.textContent = `${nextMed.title} ${nextMed.time}`;
+        mMeta.appendChild(mIc);
         mMeta.appendChild(mSpan);
         const mBtn = document.createElement('button');
         mBtn.type = 'button';
-        mBtn.className = 'mini-btn';
-        mBtn.textContent = '已吃';
-        mBtn.onclick = () => api.checkinReminder(nextMed.reminderId, nextMed.slotKey);
+        const medKey = `${nextMed.reminderId}::${nextMed.slotKey}`;
+        const alreadyChecked = pendingCheckinKeys.has(medKey);
+        mBtn.className = alreadyChecked ? 'mini-btn ok' : 'mini-btn';
+        mBtn.textContent = alreadyChecked ? '✓' : '打卡';
+        mBtn.disabled = alreadyChecked;
+        mBtn.onclick = async () => {
+          if (pendingCheckinKeys.has(medKey)) return;
+          pendingCheckinKeys.add(medKey);
+          mBtn.textContent = '✓';
+          mBtn.classList.add('ok');
+          mBtn.disabled = true;
+          try {
+            const res = await api.checkinReminder(nextMed.reminderId, nextMed.slotKey);
+            if (!res || !res.ok) {
+              pendingCheckinKeys.delete(medKey);
+              renderWidgets();
+            }
+          } catch {
+            pendingCheckinKeys.delete(medKey);
+            renderWidgets();
+          } finally {
+            pendingCheckinKeys.delete(medKey);
+          }
+        };
         mRow.appendChild(mMeta);
         mRow.appendChild(mBtn);
         box.appendChild(mRow);
@@ -264,14 +347,18 @@ const DOCK_WIDGET_REGISTRY = [
         row.draggable = true;
         row.title = it.path;
         row.ondragstart = (e) => { e.preventDefault(); api.shelfDragOne(it.id); };
+        const ic = document.createElement('span');
+        ic.className = 'row-ic';
+        ic.innerHTML = it.isDir ? ICON.folder : ICON.fileSm;
         const nm = document.createElement('span');
         nm.className = 'shelf-name';
-        nm.textContent = `${it.isDir ? '[文件夹] ' : ''}${it.name}`;
+        nm.textContent = it.name;
         const del = document.createElement('button');
         del.type = 'button';
         del.className = 'shelf-del';
         del.textContent = '×';
         del.onclick = (e) => { e.stopPropagation(); api.shelfRemove(it.id); };
+        row.appendChild(ic);
         row.appendChild(nm);
         row.appendChild(del);
         list.appendChild(row);
@@ -334,28 +421,24 @@ const DOCK_WIDGET_REGISTRY = [
       const grid = document.createElement('div');
       grid.className = 'win-grid';
 
-      const topBtn = document.createElement('button');
-      topBtn.type = 'button';
-      topBtn.className = aw?.isTopmost ? 'action-pill on' : 'action-pill';
-      topBtn.textContent = aw?.isTopmost ? '已置顶' : '置顶';
-      topBtn.onclick = () => api.windowTopmost();
-
-      const opBtn = document.createElement('button');
-      opBtn.type = 'button';
       const op = Number(aw?.opacity) || 100;
-      opBtn.className = op < 95 ? 'action-pill on' : 'action-pill';
-      opBtn.textContent = op < 95 ? `透 ${op}%` : '透明度';
-      opBtn.onclick = () => api.windowOpacity();
-
-      const rescueBtn = document.createElement('button');
-      rescueBtn.type = 'button';
-      rescueBtn.className = 'action-pill';
-      rescueBtn.textContent = '拉回跑飞';
-      rescueBtn.onclick = () => api.windowRescue();
-
-      grid.appendChild(topBtn);
-      grid.appendChild(opBtn);
-      grid.appendChild(rescueBtn);
+      grid.appendChild(makeTile({
+        icon: ICON.pin,
+        label: aw?.isTopmost ? '已置顶' : '置顶',
+        active: Boolean(aw?.isTopmost),
+        onClick: () => api.windowTopmost(),
+      }));
+      grid.appendChild(makeTile({
+        icon: ICON.opacity,
+        label: op < 95 ? `透 ${op}%` : '透明度',
+        active: op < 95,
+        onClick: () => api.windowOpacity(),
+      }));
+      grid.appendChild(makeTile({
+        icon: ICON.move,
+        label: '拉回跑飞',
+        onClick: () => api.windowRescue(),
+      }));
       box.appendChild(grid);
       return box;
     },
@@ -369,20 +452,15 @@ const DOCK_WIDGET_REGISTRY = [
       const grid = document.createElement('div');
       grid.className = 'action-grid';
       const actions = [
-        { label: '秒开面板', run: () => api.openLauncher('launch') },
-        { label: '剪贴历史', run: () => api.openLauncher('clipboard') },
-        { label: '贴图存桌', run: () => api.pasteToFile() },
-        { label: '图片贴屏', run: () => api.pinImage('') },
-        { label: '主窗口', run: () => api.openMain('reminders') },
-        { label: '最近文件', run: () => api.openLauncher('files') },
+        { icon: ICON.search, label: '秒开面板', run: () => api.openLauncher('launch') },
+        { icon: ICON.history, label: '剪贴历史', run: () => api.openLauncher('clipboard') },
+        { icon: ICON.fileDown, label: '贴图存桌', run: () => api.pasteToFile() },
+        { icon: ICON.pin, label: '图片贴屏', run: () => api.pinImage('') },
+        { icon: ICON.appWindow, label: '主窗口', run: () => api.openMain('reminders') },
+        { icon: ICON.clock, label: '最近文件', run: () => api.openLauncher('files') },
       ];
       for (const a of actions) {
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'action-pill';
-        btn.textContent = a.label;
-        btn.onclick = a.run;
-        grid.appendChild(btn);
+        grid.appendChild(makeTile({ icon: a.icon, label: a.label, onClick: a.run }));
       }
       box.appendChild(grid);
       return box;
@@ -396,8 +474,15 @@ const DOCK_WIDGET_REGISTRY = [
       box.className = 'widget';
       const row = document.createElement('div');
       row.className = 'checkin-row';
+      const meta = document.createElement('div');
+      meta.className = 'checkin-meta';
+      const ic = document.createElement('span');
+      ic.className = state.keepAwake ? 'row-ic accent' : 'row-ic';
+      ic.innerHTML = ICON.coffee;
       const label = document.createElement('span');
-      label.textContent = state.keepAwake ? '☕ 屏幕常亮中' : '☕ 保持屏幕常亮';
+      label.textContent = state.keepAwake ? '屏幕常亮中' : '保持屏幕常亮';
+      meta.appendChild(ic);
+      meta.appendChild(label);
       const sw = document.createElement('button');
       sw.type = 'button';
       sw.className = state.keepAwake ? 'switch on' : 'switch';
@@ -406,7 +491,7 @@ const DOCK_WIDGET_REGISTRY = [
         state.keepAwake = Boolean(res && res.keepAwake);
         renderWidgets();
       };
-      row.appendChild(label);
+      row.appendChild(meta);
       row.appendChild(sw);
       box.appendChild(row);
       return box;
@@ -432,11 +517,23 @@ function scheduleDim() {
   }, 3000);
 }
 
+function updateScrollFade() {
+  const hasMore =
+    state.mode === 'panel' &&
+    widgetsBody.scrollHeight - widgetsBody.scrollTop - widgetsBody.clientHeight > 6;
+  panel.classList.toggle('has-more', hasMore);
+}
+
 function syncHeight() {
   if (state.mode !== 'panel') return;
   requestAnimationFrame(() => {
-    const h = Math.ceil(panel.getBoundingClientRect().height) + 20;
+    const headerH = dragHeader.getBoundingClientRect().height;
+    const custH = customizeOpen ? customizePanel.scrollHeight : 0;
+    const bodyH = widgetsBody.scrollHeight;
+    // +2px panel 上下边框 +20px #drawerWrap 上下 padding
+    const h = Math.ceil(headerH + custH + bodyH) + 22;
     if (h > 40) api.setHeight(h);
+    updateScrollFade();
   });
 }
 
@@ -446,8 +543,9 @@ function renderCustomize() {
   for (const chipDef of ALL_CUSTOMIZE_CHIPS) {
     const btn = document.createElement('button');
     btn.type = 'button';
-    btn.className = w[chipDef.id] !== false && (chipDef.id !== 'keepAwake' || w[chipDef.id] === true) ? 'chip on' : 'chip';
-    btn.textContent = chipDef.label;
+    const isOn = w[chipDef.id] !== false && (chipDef.id !== 'keepAwake' || w[chipDef.id] === true);
+    btn.className = isOn ? 'chip on' : 'chip';
+    btn.textContent = isOn ? `✓ ${chipDef.label}` : chipDef.label;
     btn.onclick = () => {
       const cur = Boolean(chipDef.id === 'keepAwake' ? w[chipDef.id] : w[chipDef.id] !== false);
       api.updateConfig({ widgets: { [chipDef.id]: !cur } });
@@ -475,7 +573,13 @@ function renderWidgets() {
   if (rendered === 0) {
     const empty = document.createElement('div');
     empty.className = 'empty-hint';
-    empty.textContent = '已隐藏所有卡片，点右上角 ⚙ 开启';
+    empty.appendChild(document.createTextNode('已隐藏所有卡片 '));
+    const openBtn = document.createElement('button');
+    openBtn.type = 'button';
+    openBtn.className = 'link-btn';
+    openBtn.textContent = '自定义';
+    openBtn.onclick = () => custBtn.click();
+    empty.appendChild(openBtn);
     widgetsBody.appendChild(empty);
   }
   syncHeight();
@@ -486,37 +590,40 @@ function renderDropView() {
   if (state.dropDoneMsg) {
     const done = document.createElement('div');
     done.className = 'drop-done';
-    done.textContent = state.dropDoneMsg;
+    done.innerHTML = ICON.check;
+    const msg = document.createElement('span');
+    msg.textContent = state.dropDoneMsg;
+    done.appendChild(msg);
     dropView.appendChild(done);
     return;
   }
   const zones = [
     {
       target: 'shelf',
-      icon: '📦',
+      icon: ICON.package,
       title: '放入文件暂存架',
-      sub: '多处收集后可一起拖出或打 ZIP',
+      sub: '攒一起再拖出 / 打 ZIP',
       accent: state.dragKind === 'other',
     },
     {
       target: 'clipboard',
-      icon: '📲',
+      icon: ICON.phone,
       title: '发到手机 / 存中转站',
-      sub: '文字、图片、任意文件直接同步',
+      sub: '文字图片文件都行',
       accent: false,
     },
     {
       target: 'compress',
-      icon: '🖼️',
-      title: '图片工坊（压图 / 转JPG）',
-      sub: '直接带图打开压缩与拼长图',
+      icon: ICON.image,
+      title: '图片工坊',
+      sub: '压图 · 转 JPG · 拼图',
       accent: state.dragKind === 'image',
     },
     {
       target: 'media',
-      icon: '🎬',
-      title: '音视频工坊（抽音频 / 瘦身）',
-      sub: '提取 MP3、压小视频或做表情包',
+      icon: ICON.film,
+      title: '音视频工坊',
+      sub: '抽 MP3 · 压视频 · 表情包',
       accent: state.dragKind === 'video',
     },
   ];
@@ -541,10 +648,10 @@ function renderDropView() {
           if (res && res.ok) {
             state.dropDoneMsg =
               z.target === 'clipboard'
-                ? `✓ 已存入中转站（${res.count}）`
+                ? `已存入中转站（${res.count}）`
                 : z.target === 'compress'
-                  ? '✓ 正在打开图片工坊…'
-                  : '✓ 正在打开音视频工坊…';
+                  ? '正在打开图片工坊…'
+                  : '正在打开音视频工坊…';
             renderDropView();
             setTimeout(() => {
               state.dropDoneMsg = '';
@@ -558,7 +665,7 @@ function renderDropView() {
       if (text && z.target === 'clipboard') {
         const res = await api.dropText(text);
         if (res && res.ok) {
-          state.dropDoneMsg = '✓ 已将文字发到中转站';
+          state.dropDoneMsg = '已将文字发到中转站';
           renderDropView();
           setTimeout(() => {
             state.dropDoneMsg = '';
@@ -584,16 +691,25 @@ function applyViewMode() {
   customizePanel.classList.toggle('open', customizeOpen && state.mode === 'panel');
 
   if (state.mode === 'collapsed') {
+    const token = ++viewToken;
+    const wasOpen = drawerWrap.style.display === 'block';
     panel.classList.remove('visible');
-    drawerWrap.style.display = 'none';
-    earView.style.display = 'flex';
-    scheduleDim();
+    const finish = () => {
+      if (token !== viewToken || state.mode !== 'collapsed') return;
+      drawerWrap.style.display = 'none';
+      earView.style.display = 'flex';
+      scheduleDim();
+    };
+    if (wasOpen && !reduceMotion) setTimeout(finish, 110);
+    else finish();
     return;
   }
 
+  ++viewToken;
   earView.style.display = 'none';
   drawerWrap.style.display = 'block';
-  requestAnimationFrame(() => panel.classList.add('visible'));
+  void panel.offsetWidth;
+  panel.classList.add('visible');
 
   if (state.mode === 'drop') {
     headerTitle.textContent = '松手投递到…';
@@ -656,17 +772,20 @@ window.addEventListener('mousemove', (e) => {
   if (earPointerDown) {
     if (!earMoved && Math.hypot(e.screenX - earDownX, e.screenY - earDownY) > 5) {
       earMoved = true;
+      document.body.classList.add('is-dragging');
       api.dragStart();
     }
-    if (earMoved) api.dragMove();
+    if (earMoved) queueDragMove();
   } else if (headerDragging) {
-    api.dragMove();
+    queueDragMove();
   }
 });
 window.addEventListener('mouseup', () => {
   if (earPointerDown) {
     earPointerDown = false;
     if (earMoved) {
+      if (dragRaf) { cancelAnimationFrame(dragRaf); dragRaf = 0; api.dragMove(); }
+      document.body.classList.remove('is-dragging');
       api.dragEnd();
     } else {
       api.expand({ mode: 'panel' });
@@ -674,6 +793,8 @@ window.addEventListener('mouseup', () => {
   }
   if (headerDragging) {
     headerDragging = false;
+    if (dragRaf) { cancelAnimationFrame(dragRaf); dragRaf = 0; api.dragMove(); }
+    document.body.classList.remove('is-dragging');
     api.dragEnd();
   }
 });
@@ -691,11 +812,14 @@ earView.addEventListener('dragenter', (e) => {
 });
 earView.addEventListener('dragover', (e) => e.preventDefault());
 drawerWrap.addEventListener('dragover', (e) => e.preventDefault());
+widgetsBody.addEventListener('scroll', updateScrollFade, { passive: true });
+window.addEventListener('resize', updateScrollFade);
 
 // ===== Drawer Controls =====
 dragHeader.addEventListener('mousedown', (e) => {
   if (e.button !== 0 || e.target.closest('button')) return;
   headerDragging = true;
+  document.body.classList.add('is-dragging');
   api.dragStart();
 });
 pinBtn.onclick = () => {
@@ -730,10 +854,16 @@ api.onState((next) => {
 });
 api.onMode((m) => {
   if (!m) return;
-  state.mode = m.mode || 'collapsed';
+  const nextMode = m.mode || 'collapsed';
   if (m.edge) state.config.edge = m.edge;
   if (m.pinned !== undefined) state.pinned = Boolean(m.pinned);
   if (m.dragKind) state.dragKind = m.dragKind;
+  if (nextMode === state.mode && nextMode !== 'drop') {
+    document.body.dataset.edge = state.config.edge || 'right';
+    pinBtn.classList.toggle('active', state.pinned);
+    return;
+  }
+  state.mode = nextMode;
   if (state.mode !== 'panel') customizeOpen = false;
   applyViewMode();
 });

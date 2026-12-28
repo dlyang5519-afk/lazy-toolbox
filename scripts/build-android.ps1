@@ -1,7 +1,7 @@
 ﻿param(
   [switch]$DebugBuild,
-  [int]$VersionCode = 3,
-  [string]$VersionName = '1.1.1',
+  [int]$VersionCode = 4,
+  [string]$VersionName = '1.1.2',
   [switch]$BakeLanIp,
   [string]$Toolchain = 'D:\AI\AndroidToolchain'
 )
