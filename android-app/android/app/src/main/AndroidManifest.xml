@@ -32,6 +32,15 @@
             android:noHistory="true"
             android:taskAffinity="" />
 
+        <!-- Zero-UI trampoline for opening files / links pushed from PC notifications -->
+        <activity
+            android:name=".PcPushOpenActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:taskAffinity="" />
+
         <!-- Share target: "发到电脑" (silent background upload) -->
         <activity
             android:name=".ShareReceiverActivity"

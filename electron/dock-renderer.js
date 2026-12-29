@@ -11,6 +11,9 @@ const state = {
   clips: [],
   shelfItems: [],
   activeWindow: null,
+  desktopPeek: { active: false, count: 0 },
+  clickThroughWindows: [],
+  dimmer: { enabled: false, level: 35 },
   waterToday: 0,
   waterGoal: 8,
   pendingMeds: [],
@@ -104,6 +107,9 @@ const ICON = {
   check: svgIcon('<path d="M20 6 9 17l-5-5"/>', 15),
   opacity: svgIcon('<circle cx="12" cy="12" r="10"/><path d="M12 2a10 10 0 0 1 0 20z" fill="currentColor"/>', 16),
   move: svgIcon('<path d="M5 9l-3 3 3 3M9 5l3-3 3 3M15 19l-3 3-3-3M19 9l3 3-3 3M2 12h20M12 2v20"/>', 16),
+  pointerOff: svgIcon('<path d="m3 3 7.07 16.97 2.51-7.39 7.39-2.51L3 3z"/><path d="m13 13 6 6"/>', 16),
+  layers: svgIcon('<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 15h18"/>', 16),
+  moon: svgIcon('<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>', 16),
 };
 
 function makeTile({ icon, label, active = false, onClick }) {
@@ -418,10 +424,32 @@ const DOCK_WIDGET_REGISTRY = [
       title.textContent = aw?.title ? `当前：${aw.title}` : '切换任意窗口后可置顶/调透';
       box.appendChild(title);
 
+      const ctList = Array.isArray(state.clickThroughWindows) ? state.clickThroughWindows : [];
+      if (ctList.length > 0) {
+        const banner = document.createElement('div');
+        banner.className = 'ct-banner';
+        const ctText = document.createElement('span');
+        ctText.className = 'ct-text';
+        ctText.textContent = ctList.length === 1
+          ? `穿透中：${ctList[0].title}`
+          : `${ctList.length} 个窗口穿透中`;
+        const ctBtn = document.createElement('button');
+        ctBtn.type = 'button';
+        ctBtn.className = 'ct-restore-btn';
+        ctBtn.textContent = '恢复点击';
+        ctBtn.onclick = () => api.windowRestoreClickThrough(ctList.length === 1 ? ctList[0].hwnd : '');
+        banner.appendChild(ctText);
+        banner.appendChild(ctBtn);
+        box.appendChild(banner);
+      }
+
       const grid = document.createElement('div');
       grid.className = 'win-grid';
 
       const op = Number(aw?.opacity) || 100;
+      const peek = state.desktopPeek || { active: false, count: 0 };
+      const dim = state.dimmer || { enabled: false, level: 35 };
+
       grid.appendChild(makeTile({
         icon: ICON.pin,
         label: aw?.isTopmost ? '已置顶' : '置顶',
@@ -435,11 +463,68 @@ const DOCK_WIDGET_REGISTRY = [
         onClick: () => api.windowOpacity(),
       }));
       grid.appendChild(makeTile({
+        icon: ICON.pointerOff,
+        label: aw?.isClickThrough ? '取消穿透' : ctList.length > 0 ? '恢复穿透' : '穿透',
+        active: Boolean(aw?.isClickThrough || ctList.length > 0),
+        onClick: () => {
+          if (!aw?.isClickThrough && ctList.length > 0) {
+            api.windowRestoreClickThrough('');
+          } else {
+            api.windowClickThrough();
+          }
+        },
+      }));
+      grid.appendChild(makeTile({
+        icon: ICON.layers,
+        label: peek.active ? `还原 ${peek.count} 窗` : '桌面闪现',
+        active: Boolean(peek.active),
+        onClick: () => api.desktopPeek(),
+      }));
+      grid.appendChild(makeTile({
+        icon: ICON.moon,
+        label: dim.enabled ? `暗屏 ${dim.level}%` : '护眼暗屏',
+        active: Boolean(dim.enabled),
+        onClick: () => api.dimmerToggle(),
+      }));
+      grid.appendChild(makeTile({
         icon: ICON.move,
         label: '拉回跑飞',
         onClick: () => api.windowRescue(),
       }));
       box.appendChild(grid);
+
+      if (dim.enabled) {
+        const dimRow = document.createElement('div');
+        dimRow.className = 'dimmer-row';
+        const dimLabel = document.createElement('span');
+        dimLabel.className = 'dimmer-label';
+        dimLabel.textContent = '暗度';
+        const slider = document.createElement('input');
+        slider.type = 'range';
+        slider.className = 'dimmer-slider';
+        slider.min = '10';
+        slider.max = '70';
+        slider.step = '5';
+        slider.value = String(dim.level);
+        const valText = document.createElement('span');
+        valText.className = 'dimmer-val';
+        valText.textContent = `${dim.level}%`;
+        let levelTimer = null;
+        slider.oninput = () => {
+          const next = Number(slider.value) || 35;
+          valText.textContent = `${next}%`;
+          if (levelTimer) clearTimeout(levelTimer);
+          levelTimer = setTimeout(() => api.dimmerLevel(next), 40);
+        };
+        slider.onchange = () => {
+          if (levelTimer) { clearTimeout(levelTimer); levelTimer = null; }
+          api.dimmerLevel(Number(slider.value) || 35);
+        };
+        dimRow.appendChild(dimLabel);
+        dimRow.appendChild(slider);
+        dimRow.appendChild(valText);
+        box.appendChild(dimRow);
+      }
       return box;
     },
   },

@@ -31,6 +31,12 @@ contextBridge.exposeInMainWorld('lazyDock', {
   windowTopmost: () => ipcRenderer.invoke('dock:window-topmost'),
   windowOpacity: () => ipcRenderer.invoke('dock:window-opacity'),
   windowRescue: () => ipcRenderer.invoke('dock:window-rescue'),
+  windowClickThrough: () => ipcRenderer.invoke('dock:window-click-through'),
+  windowRestoreClickThrough: (hwnd) =>
+    ipcRenderer.invoke('dock:window-restore-click-through', hwnd ? String(hwnd) : ''),
+  desktopPeek: () => ipcRenderer.invoke('dock:desktop-peek'),
+  dimmerToggle: () => ipcRenderer.invoke('dock:dimmer-toggle'),
+  dimmerLevel: (level) => ipcRenderer.invoke('dock:dimmer-level', Number(level) || 35),
   pasteToFile: () => ipcRenderer.invoke('dock:paste-to-file'),
   pinImage: (clipId) => ipcRenderer.invoke('dock:pin-image', clipId ? String(clipId) : ''),
   dragStart: () => ipcRenderer.send('dock:drag-start'),

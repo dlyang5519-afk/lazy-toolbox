@@ -8,6 +8,7 @@ function createTrayManager({
   clipboardSync,
   launcher,
   dockManager,
+  dimmerManager,
   pasteToFileManager,
   pinImageManager,
   windowManager,
@@ -28,6 +29,23 @@ function createTrayManager({
       hs.pasteFileHotkey && hs.pasteFileHotkey !== 'off' ? ` (${hs.pasteFileHotkey})` : '';
     const pinKey =
       hs.pinImageHotkey && hs.pinImageHotkey !== 'off' ? ` (${hs.pinImageHotkey})` : '';
+    const peekKey =
+      hs.desktopPeekHotkey && hs.desktopPeekHotkey !== 'off' ? ` (${hs.desktopPeekHotkey})` : '';
+    const peekState = windowManager?.getDesktopPeekState?.() || { active: false, count: 0 };
+    const ctWindows = windowManager?.getClickThroughWindows?.() || [];
+    const dimmerState = dimmerManager?.getState?.() || { enabled: false, level: 35 };
+
+    const extraWindowItems = [];
+    if (ctWindows.length > 0) {
+      extraWindowItems.push({
+        label: `恢复穿透窗口 (${ctWindows.length})`,
+        click: () => {
+          windowManager?.restoreAllClickThrough?.();
+          dockManager?.refresh?.();
+          rebuild();
+        },
+      });
+    }
 
     const menu = Menu.buildFromTemplate([
       { label: `快速呼出面板${lKey}`, click: () => launcher.open('launch') },
@@ -49,6 +67,20 @@ function createTrayManager({
         click: () => pinImageManager?.pinFromClipboardOrClip(),
       },
       {
+        label: peekState.active
+          ? `还原收起的窗口 (${peekState.count})${peekKey}`
+          : `桌面闪现${peekKey}`,
+        click: () => {
+          const res = windowManager?.toggleDesktopPeek?.();
+          if (res?.action === 'empty') {
+            showSimpleNotification?.('没有可收起的窗口', '桌面已经是空的了');
+          }
+          dockManager?.refresh?.();
+          rebuild();
+        },
+      },
+      ...extraWindowItems,
+      {
         label: '救援跑飞的窗口',
         click: () => {
           const res = windowManager?.rescueAllOffscreenWindows?.();
@@ -59,6 +91,16 @@ function createTrayManager({
         },
       },
       { type: 'separator' },
+      {
+        label: dimmerState.enabled ? `深夜护眼暗屏 (${dimmerState.level}%)` : '深夜护眼暗屏',
+        type: 'checkbox',
+        checked: Boolean(dimmerState.enabled),
+        click: () => {
+          dimmerManager?.toggle?.();
+          dockManager?.refresh?.();
+          rebuild();
+        },
+      },
       {
         label: '保持屏幕常亮',
         type: 'checkbox',

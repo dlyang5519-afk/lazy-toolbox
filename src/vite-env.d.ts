@@ -17,6 +17,8 @@ interface Window {
       pinImageRegistered: boolean;
       topmostHotkey: string;
       topmostRegistered: boolean;
+      desktopPeekHotkey: string;
+      desktopPeekRegistered: boolean;
     }>;
     openLauncher?: (tab?: 'launch' | 'clipboard') => Promise<boolean>;
     onNavigateModule?: (cb: (moduleId: string) => void) => () => void;

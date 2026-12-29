@@ -30,6 +30,7 @@ const { createDockManager } = require('./modules/dock.cjs');
 const { createHotkeyManager } = require('./modules/hotkeys.cjs');
 const { createPasteToFileManager } = require('./modules/paste-to-file.cjs');
 const { createPinImageManager } = require('./modules/pin-image.cjs');
+const { createDimmerManager } = require('./modules/dimmer.cjs');
 
 const PORT = Number(process.env.PORT) || 3838;
 const APP_URL = `http://127.0.0.1:${PORT}`;
@@ -170,7 +171,7 @@ const popupManager = createPopupManager({
   showMainWindow,
   isQuitting: () => isQuitting,
 });
-const windowManager = createWindowManager({ app, screen });
+const windowManager = createWindowManager({ app, screen, getMainWindow: () => mainWindow });
 const recentFilesManager = createRecentFilesManager({ app, shell });
 const pasteToFileManager = createPasteToFileManager({
   app,
@@ -201,6 +202,7 @@ const hotkeyManager = createHotkeyManager({
 let appIndexer = null;
 let launcher = null;
 let dockManager = null;
+let dimmerManager = null;
 
 function buildHotkeyHandlers() {
   return {
@@ -217,6 +219,16 @@ function buildHotkeyHandlers() {
         );
       } else {
         showSimpleNotification('未置顶窗口', res.error || '请先选中要置顶的窗口');
+      }
+    },
+    desktopPeek: () => {
+      const res = windowManager.toggleDesktopPeek();
+      dockManager?.refresh();
+      trayManager?.rebuild();
+      if (!res?.ok) {
+        showSimpleNotification('桌面闪现失败', res?.error || '当前系统不支持');
+      } else if (res.action === 'empty') {
+        showSimpleNotification('没有可收起的窗口', '桌面已经是空的了');
       }
     },
   };
@@ -366,6 +378,15 @@ app.whenReady().then(async () => {
       },
     });
 
+    dimmerManager = createDimmerManager({
+      BrowserWindow,
+      screen,
+      electronDir: __dirname,
+      onChanged: () => {
+        trayManager?.rebuild();
+        dockManager?.refresh();
+      },
+    });
     appIndexer = createAppIndexer({ app, shell, dataDir });
     launcher = createLauncherManager({
       app,
@@ -382,6 +403,7 @@ app.whenReady().then(async () => {
       getServerHandle: () => serverHandle,
       appIndexer,
       windowManager,
+      dimmerManager,
       recentFilesManager,
       clipboardSync,
       hotkeyManager,
@@ -408,6 +430,7 @@ app.whenReady().then(async () => {
       appUrl: APP_URL,
       getServerHandle: () => serverHandle,
       windowManager,
+      dimmerManager,
       clipboardSync,
       launcher,
       pasteToFileManager,
@@ -428,6 +451,7 @@ app.whenReady().then(async () => {
       clipboardSync,
       launcher,
       dockManager,
+      dimmerManager,
       pasteToFileManager,
       pinImageManager,
       windowManager,
@@ -465,6 +489,8 @@ app.whenReady().then(async () => {
 app.on('before-quit', () => {
   isQuitting = true;
   clipboardSync.stop();
+  windowManager?.restoreAllClickThrough?.();
+  dimmerManager?.destroy?.();
   popupManager.destroy();
   dockManager?.destroy();
   pinImageManager?.destroyAll();

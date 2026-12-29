@@ -2,6 +2,7 @@ export interface NativeSyncStatus {
   pcOrigin: string;
   bgSyncEnabled: boolean;
   autoSaveImagesToGallery: boolean;
+  autoSyncScreenshots?: boolean;
   serviceRunning: boolean;
   notificationsAllowed: boolean;
   exactAlarmAllowed?: boolean;
@@ -49,6 +50,7 @@ interface LazyNativePluginApi {
     pcOrigin?: string;
     bgSyncEnabled?: boolean;
     autoSaveImagesToGallery?: boolean;
+    autoSyncScreenshots?: boolean;
   }) => Promise<NativeSyncStatus>;
   getSyncStatus: () => Promise<NativeSyncStatus>;
   requestNotificationPermission: () => Promise<NativeSyncStatus>;
@@ -104,6 +106,7 @@ export const androidBridge = {
     pcOrigin?: string;
     bgSyncEnabled?: boolean;
     autoSaveImagesToGallery?: boolean;
+    autoSyncScreenshots?: boolean;
   }) => {
     const p = getPlugin();
     if (!p) return null;

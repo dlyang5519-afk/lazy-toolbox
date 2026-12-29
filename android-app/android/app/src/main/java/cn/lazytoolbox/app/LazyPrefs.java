@@ -12,6 +12,8 @@ public final class LazyPrefs {
     private static final String KEY_PC_ORIGIN = "pc_origin";
     private static final String KEY_BG_SYNC = "bg_sync_enabled";
     private static final String KEY_AUTO_SAVE_IMG = "auto_save_images";
+    private static final String KEY_AUTO_SYNC_SCREENSHOTS = "auto_sync_screenshots";
+    private static final String KEY_LAST_SCREENSHOT_ID = "last_synced_screenshot_id";
     private static final String KEY_LAST_CLIP_ID = "last_synced_clip_id";
     private static final String KEY_LAST_SENT_SIG = "last_sent_sig";
     private static final String KEY_SAVED_GALLERY_IDS = "saved_gallery_ids";
@@ -65,6 +67,22 @@ public final class LazyPrefs {
 
     public static void setAutoSaveImages(Context ctx, boolean enabled) {
         prefs(ctx).edit().putBoolean(KEY_AUTO_SAVE_IMG, enabled).apply();
+    }
+
+    public static boolean isAutoSyncScreenshots(Context ctx) {
+        return prefs(ctx).getBoolean(KEY_AUTO_SYNC_SCREENSHOTS, false);
+    }
+
+    public static void setAutoSyncScreenshots(Context ctx, boolean enabled) {
+        prefs(ctx).edit().putBoolean(KEY_AUTO_SYNC_SCREENSHOTS, enabled).apply();
+    }
+
+    public static long getLastSyncedScreenshotId(Context ctx) {
+        return prefs(ctx).getLong(KEY_LAST_SCREENSHOT_ID, 0L);
+    }
+
+    public static void setLastSyncedScreenshotId(Context ctx, long id) {
+        prefs(ctx).edit().putLong(KEY_LAST_SCREENSHOT_ID, id).apply();
     }
 
     public static String getLastSyncedClipId(Context ctx) {

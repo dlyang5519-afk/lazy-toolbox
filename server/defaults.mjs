@@ -123,6 +123,7 @@ export const DEFAULT_SETTINGS = {
   pasteFileHotkey: 'Alt+S',
   pinImageHotkey: 'Alt+P',
   topmostHotkey: 'Alt+T',
+  desktopPeekHotkey: 'Alt+D',
   dock: DEFAULT_DOCK_SETTINGS,
   pushUrl: '',
   pushType: 'auto',

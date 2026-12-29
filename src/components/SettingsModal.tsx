@@ -326,6 +326,32 @@ export function SettingsModal({
                   />
                 </button>
               </div>
+              <div className="px-3.5 py-2.5 flex items-center justify-between gap-3" style={{ borderColor: 'var(--border-hairline)' }}>
+                <div className="flex items-center gap-1.5 text-[13px] font-medium" style={{ color: 'var(--text-primary)' }}>
+                  <span>截图自动同步电脑</span>
+                  <InfoTip text="在家连上电脑时，手机刚截的图自动进电脑剪贴板，电脑直接 Ctrl+V 粘贴" />
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={Boolean(androidSync.autoSyncScreenshots)}
+                  onClick={async () => {
+                    const target = !androidSync.autoSyncScreenshots;
+                    if (target && !androidSync.storageAllowed) {
+                      await androidBridge.requestStoragePermission();
+                    }
+                    const next = await androidBridge.configureSync({ autoSyncScreenshots: target });
+                    if (next) setAndroidSync(next);
+                  }}
+                  className="w-11 h-6 rounded-full p-0.5 cursor-pointer transition-colors shrink-0"
+                  style={{ backgroundColor: androidSync.autoSyncScreenshots ? 'var(--accent)' : 'var(--border-strong)' }}
+                >
+                  <span
+                    className="block w-5 h-5 rounded-full bg-white shadow transition-transform"
+                    style={{ transform: androidSync.autoSyncScreenshots ? 'translateX(20px)' : 'translateX(0)' }}
+                  />
+                </button>
+              </div>
               {!androidSync.notificationsAllowed && (
                 <div className="px-3.5 py-2.5 flex items-center justify-between gap-2">
                   <span className="text-[12.5px]" style={{ color: 'var(--warn)' }}>
@@ -380,17 +406,18 @@ export function SettingsModal({
           {/* Global Hotkeys (desktop only) */}
           {isDesktop && (() => {
             const hotkeyDefs: Array<{
-              field: 'launcherHotkey' | 'clipboardHotkey' | 'pasteFileHotkey' | 'pinImageHotkey' | 'topmostHotkey';
-              regField: 'launcherRegistered' | 'clipboardRegistered' | 'pasteFileRegistered' | 'pinImageRegistered' | 'topmostRegistered';
+              field: 'launcherHotkey' | 'clipboardHotkey' | 'pasteFileHotkey' | 'pinImageHotkey' | 'topmostHotkey' | 'desktopPeekHotkey';
+              regField: 'launcherRegistered' | 'clipboardRegistered' | 'pasteFileRegistered' | 'pinImageRegistered' | 'topmostRegistered' | 'desktopPeekRegistered';
               label: string;
               defaultKey: string;
               options: readonly string[];
             }> = [
               { field: 'launcherHotkey', regField: 'launcherRegistered', label: '快启面板', defaultKey: 'Alt+Q', options: ['Alt+Q', 'Alt+Space', 'Ctrl+Space', 'off'] },
               { field: 'clipboardHotkey', regField: 'clipboardRegistered', label: '剪贴板历史', defaultKey: 'Alt+V', options: ['Alt+V', 'Ctrl+Shift+V', 'Alt+C', 'off'] },
-              { field: 'pasteFileHotkey', regField: 'pasteFileRegistered', label: '贴图/文字成文件', defaultKey: 'Alt+S', options: ['Alt+S', 'Ctrl+Alt+V', 'Alt+D', 'off'] },
+              { field: 'pasteFileHotkey', regField: 'pasteFileRegistered', label: '贴图/文字成文件', defaultKey: 'Alt+S', options: ['Alt+S', 'Ctrl+Alt+V', 'Ctrl+Alt+S', 'off'] },
               { field: 'pinImageHotkey', regField: 'pinImageRegistered', label: '图片悬浮贴屏', defaultKey: 'Alt+P', options: ['Alt+P', 'F3', 'Alt+F2', 'off'] },
               { field: 'topmostHotkey', regField: 'topmostRegistered', label: '窗口一键置顶', defaultKey: 'Alt+T', options: ['Alt+T', 'Ctrl+Alt+T', 'Alt+W', 'off'] },
+              { field: 'desktopPeekHotkey', regField: 'desktopPeekRegistered', label: '桌面闪现', defaultKey: 'Alt+D', options: ['Alt+D', 'Alt+X', 'Ctrl+Alt+D', 'off'] },
             ];
             return (
               <section className="space-y-2.5">

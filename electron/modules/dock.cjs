@@ -22,6 +22,7 @@ function createDockManager({
   appUrl,
   getServerHandle,
   windowManager,
+  dimmerManager,
   clipboardSync,
   launcher,
   pasteToFileManager,
@@ -106,6 +107,7 @@ function createDockManager({
           hwnd: fg.hwnd,
           title: fg.title || '当前窗口',
           isTopmost: Boolean(fg.isTopmost),
+          isClickThrough: Boolean(fg.isClickThrough),
           opacity: Number(fg.opacity) || 100,
         };
       }
@@ -199,6 +201,9 @@ function createDockManager({
       clips: snap.clips || [],
       shelfItems,
       activeWindow: lastExternalWindow,
+      desktopPeek: windowManager?.getDesktopPeekState?.() || { active: false, count: 0 },
+      clickThroughWindows: windowManager?.getClickThroughWindows?.() || [],
+      dimmer: dimmerManager?.getState?.() || { enabled: false, level: 35 },
       waterToday: snap.waterToday || 0,
       waterGoal: snap.waterGoal || 8,
       pendingMeds: snap.pendingMeds || [],
@@ -292,7 +297,7 @@ function createDockManager({
         spellcheck: false,
       },
     });
-    dockWindow.setAlwaysOnTop(true, 'pop-up-menu');
+    dockWindow.setAlwaysOnTop(true, 'screen-saver');
     dockWindow.loadFile(path.join(electronDir, 'dock.html'));
     dockWindow.webContents.once('did-finish-load', () => {
       ready = true;
@@ -314,6 +319,7 @@ function createDockManager({
     if (!win.isVisible()) {
       win.showInactive();
     }
+    win.setAlwaysOnTop(true, 'screen-saver');
   }
 
   function expand(opts = {}) {
@@ -532,7 +538,10 @@ function createDockManager({
         clipboardSync.writeImageFromPath(imgPath);
       } else if (clip.kind === 'file' && clip.storedName) {
         const filePath = path.join(serverHandle.getUploadsDir(), path.basename(clip.storedName));
-        if (fs.existsSync(filePath)) shell.showItemInFolder(filePath);
+        if (fs.existsSync(filePath)) {
+          const copied = clipboardSync.writeFileFromPath?.(filePath, clip.fileName, serverHandle.getUploadsDir());
+          if (!copied) shell.showItemInFolder(filePath);
+        }
       }
       return { ok: true, kind: clip.kind };
     });
@@ -738,6 +747,46 @@ function createDockManager({
         res.count > 0 ? (res.rescuedTitles || []).slice(0, 3).join('、') : '所有窗口都在可见范围内'
       );
       return res;
+    });
+    ipcMain.handle('dock:window-click-through', () => {
+      captureForegroundWindow();
+      const targetHwnd = lastExternalWindow?.hwnd;
+      if (!targetHwnd) return { ok: false, error: '没有可控制的窗口' };
+      const res = windowManager?.toggleClickThrough?.(targetHwnd) || { ok: false };
+      if (res.ok && lastExternalWindow) {
+        lastExternalWindow = { ...lastExternalWindow, isClickThrough: Boolean(res.clickThrough) };
+      }
+      pushState();
+      onStatusChanged?.();
+      return res;
+    });
+    ipcMain.handle('dock:window-restore-click-through', (_e, hwnd) => {
+      const res = hwnd
+        ? windowManager?.disableClickThrough?.(String(hwnd))
+        : windowManager?.restoreAllClickThrough?.();
+      pushState();
+      onStatusChanged?.();
+      return res || { ok: false };
+    });
+    ipcMain.handle('dock:desktop-peek', () => {
+      const res = windowManager?.toggleDesktopPeek?.() || { ok: false };
+      if (res.action === 'empty') {
+        showSimpleNotification?.('没有可收起的窗口', '桌面已经是空的了');
+      }
+      pushState();
+      onStatusChanged?.();
+      return res;
+    });
+    ipcMain.handle('dock:dimmer-toggle', () => {
+      const state = dimmerManager?.toggle?.() || { enabled: false, level: 35 };
+      pushState();
+      onStatusChanged?.();
+      return state;
+    });
+    ipcMain.handle('dock:dimmer-level', (_e, level) => {
+      const state = dimmerManager?.setLevel?.(level) || { enabled: false, level: 35 };
+      pushState();
+      return state;
     });
     ipcMain.handle('dock:paste-to-file', async () => {
       if (!pasteToFileManager) return { ok: false };

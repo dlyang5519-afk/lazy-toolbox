@@ -16,6 +16,7 @@ function createLauncherManager({
   getServerHandle,
   appIndexer,
   windowManager,
+  dimmerManager,
   recentFilesManager,
   clipboardSync,
   hotkeyManager,
@@ -92,7 +93,7 @@ function createLauncherManager({
         spellcheck: false,
       },
     });
-    launcherWindow.setAlwaysOnTop(true, 'pop-up-menu');
+    launcherWindow.setAlwaysOnTop(true, 'screen-saver');
     launcherWindow.loadFile(path.join(electronDir, 'launcher.html'));
     launcherWindow.webContents.once('did-finish-load', () => {
       launcherReady = true;
@@ -133,6 +134,8 @@ function createLauncherManager({
       clips: serverHandle ? serverHandle.getDesktopClips() : [],
       hotkeys: getCurrentHotkeys(),
       keepAwake: isKeepAwake(),
+      dimmerEnabled: Boolean(dimmerManager?.getState?.().enabled),
+      desktopPeek: windowManager?.getDesktopPeekState?.() || { active: false, count: 0 },
     };
     positionWindow();
     launcherOpenedAt = Date.now();
@@ -303,7 +306,10 @@ function createLauncherManager({
         clipboardSync.writeImageFromPath(imgPath);
       } else if (clip.kind === 'file' && clip.storedName) {
         const filePath = path.join(serverHandle.getUploadsDir(), path.basename(clip.storedName));
-        if (fs.existsSync(filePath)) shell.showItemInFolder(filePath);
+        if (fs.existsSync(filePath)) {
+          const copied = clipboardSync.writeFileFromPath?.(filePath, clip.fileName, serverHandle.getUploadsDir());
+          if (!copied) shell.showItemInFolder(filePath);
+        }
       }
       hide();
       return true;
@@ -366,6 +372,18 @@ function createLauncherManager({
     ipcMain.handle('launcher:rescue-all', () => {
       hide();
       return windowManager.rescueAllOffscreenWindows();
+    });
+    ipcMain.handle('launcher:toggle-desktop-peek', () => {
+      hide();
+      const res = windowManager.toggleDesktopPeek?.() || { ok: false };
+      onStatusChanged?.();
+      return res;
+    });
+    ipcMain.handle('launcher:toggle-dimmer', () => {
+      hide();
+      const state = dimmerManager?.toggle?.() || { enabled: false, level: 35 };
+      onStatusChanged?.();
+      return state;
     });
     ipcMain.handle('launcher:pin-clip-image', (_e, clipId) => {
       hide();

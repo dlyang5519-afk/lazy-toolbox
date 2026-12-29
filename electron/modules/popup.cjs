@@ -66,7 +66,7 @@ function createPopupManager({
         spellcheck: false,
       },
     });
-    popupWindow.setAlwaysOnTop(true, 'pop-up-menu');
+    popupWindow.setAlwaysOnTop(true, 'screen-saver');
     popupWindow.setVisibleOnAllWorkspaces?.(true, { visibleOnFullScreen: true });
     popupWindow.loadFile(path.join(electronDir, 'reminder-popup.html'));
     popupWindow.webContents.once('did-finish-load', () => {
@@ -101,7 +101,7 @@ function createPopupManager({
     const win = ensureWindow();
     if (!popupReady) return;
     positionWindow();
-    win.setAlwaysOnTop(true, 'pop-up-menu');
+    win.setAlwaysOnTop(true, 'screen-saver');
     win.webContents.send('popup:show', {
       event: currentPopupEvent,
       isDark: nativeTheme.shouldUseDarkColors,

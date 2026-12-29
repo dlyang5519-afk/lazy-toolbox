@@ -260,6 +260,31 @@ body.is-dragging .ear-pill { width: 9px; opacity: 1; background: var(--accent); 
   text-overflow: ellipsis; white-space: nowrap; margin: 0 4px 6px;
 }
 .win-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; padding: 0 2px; }
+.ct-banner {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  margin: 0 2px 6px; padding: 5px 8px; border-radius: 7px;
+  background: var(--accent-soft); color: var(--text);
+  font-size: 11px;
+}
+.ct-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ct-restore-btn {
+  border: none; border-radius: 5px; background: var(--accent); color: var(--accent-fg);
+  font-size: 10.5px; font-weight: 600; padding: 2px 7px; cursor: pointer;
+  font-family: inherit; flex-shrink: 0;
+}
+.ct-restore-btn:hover { filter: brightness(1.08); }
+.dimmer-row {
+  display: flex; align-items: center; gap: 8px;
+  margin: 8px 4px 2px; font-size: 11px; color: var(--text-2);
+}
+.dimmer-label { flex-shrink: 0; }
+.dimmer-slider {
+  flex: 1; min-width: 0; height: 4px; accent-color: var(--accent); cursor: pointer;
+}
+.dimmer-val {
+  flex-shrink: 0; min-width: 30px; text-align: right;
+  font-variant-numeric: tabular-nums; color: var(--text); font-weight: 600;
+}
 
 /* Checkin widget */
 .checkin-row {

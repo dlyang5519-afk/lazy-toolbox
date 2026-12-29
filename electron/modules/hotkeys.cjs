@@ -4,6 +4,7 @@ const HOTKEY_SPECS = [
   { keyField: 'pasteFileHotkey', regField: 'pasteFileRegistered', defaultAccel: 'Alt+S', handlerName: 'pasteFile' },
   { keyField: 'pinImageHotkey', regField: 'pinImageRegistered', defaultAccel: 'Alt+P', handlerName: 'pinImage' },
   { keyField: 'topmostHotkey', regField: 'topmostRegistered', defaultAccel: 'Alt+T', handlerName: 'topmost' },
+  { keyField: 'desktopPeekHotkey', regField: 'desktopPeekRegistered', defaultAccel: 'Alt+D', handlerName: 'desktopPeek' },
 ];
 
 function createHotkeyManager({ globalShortcut, onChanged }) {
@@ -18,6 +19,8 @@ function createHotkeyManager({ globalShortcut, onChanged }) {
     pinImageRegistered: false,
     topmostHotkey: 'Alt+T',
     topmostRegistered: false,
+    desktopPeekHotkey: 'Alt+D',
+    desktopPeekRegistered: false,
   };
 
   function resolveAccel(settings, spec) {

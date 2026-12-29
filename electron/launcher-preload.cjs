@@ -34,6 +34,8 @@ contextBridge.exposeInMainWorld('launcherApi', {
   toggleTopmost: (hwnd) => ipcRenderer.invoke('launcher:toggle-topmost', String(hwnd || '')),
   rescueWindow: (hwnd) => ipcRenderer.invoke('launcher:rescue-window', String(hwnd || '')),
   rescueAll: () => ipcRenderer.invoke('launcher:rescue-all'),
+  toggleDesktopPeek: () => ipcRenderer.invoke('launcher:toggle-desktop-peek'),
+  toggleDimmer: () => ipcRenderer.invoke('launcher:toggle-dimmer'),
   pinClipImage: (clipId) => ipcRenderer.invoke('launcher:pin-clip-image', clipId ? String(clipId) : ''),
   pasteToFile: () => ipcRenderer.invoke('launcher:paste-to-file'),
 });

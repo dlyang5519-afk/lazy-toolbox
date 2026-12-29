@@ -16,6 +16,8 @@ let state = {
   clips: [],
   selectedIds: [],
   keepAwake: false,
+  dimmerEnabled: false,
+  desktopPeek: { active: false, count: 0 },
   selectedIndex: 0,
   items: [],
 };
@@ -241,6 +243,12 @@ function buildItems() {
     if (q === '救援' || q === 'jy' || q === 'jiuyuan' || q === 'rescue') {
       items.push({ kind: 'cmdRescue' });
     }
+    if (q === '桌面' || q === '闪现' || q === 'zm' || q === 'sx' || q === 'peek' || q === 'desktop') {
+      items.push({ kind: 'cmdDesktopPeek' });
+    }
+    if (q === '暗屏' || q === '护眼' || q === 'hy' || q === 'ap' || q === 'dim') {
+      items.push({ kind: 'cmdDimmer' });
+    }
 
     const wins = q
       ? state.windows.filter((w) => matchPinyin(q, `${w.title} ${w.exeName}`, w.pinyinFull, w.pinyinInitials)).slice(0, 12)
@@ -371,6 +379,13 @@ function render() {
         html += `<div class="action-card${selCls}" data-idx="${idx}"><span class="action-val">剪贴板图片悬浮贴屏</span><span class="action-hint">回车置顶显示</span></div>`;
       } else if (it.kind === 'cmdRescue') {
         html += `<div class="action-card warn${selCls}" data-idx="${idx}"><span class="action-val">救援所有跑飞/屏幕外窗口</span><span class="action-hint">回车一键拉回</span></div>`;
+      } else if (it.kind === 'cmdDesktopPeek') {
+        const peekLabel = state.desktopPeek?.active
+          ? `还原收起的 ${state.desktopPeek.count} 个窗口`
+          : '桌面闪现（收起所有窗口）';
+        html += `<div class="action-card${selCls}" data-idx="${idx}"><span class="action-val">${esc(peekLabel)}</span><span class="action-hint">回车切换</span></div>`;
+      } else if (it.kind === 'cmdDimmer') {
+        html += `<div class="action-card${selCls}" data-idx="${idx}"><span class="action-val">深夜护眼暗屏（当前：${state.dimmerEnabled ? '已开启' : '关闭'}）</span><span class="action-hint">回车切换</span></div>`;
       }
     });
 
@@ -465,6 +480,14 @@ async function executeItem(idx, { clean = false, ctrl = false } = {}) {
   } else if (it.kind === 'cmdRescue') {
     const res = await window.launcherApi.rescueAll();
     flashInline(res?.count > 0 ? `已拉回 ${res.count} 个跑飞窗口` : '所有窗口都在可见范围', true);
+  } else if (it.kind === 'cmdDesktopPeek') {
+    const res = await window.launcherApi.toggleDesktopPeek();
+    if (res?.action === 'empty') flashInline('没有可收起的窗口', true);
+    else window.launcherApi.hide();
+  } else if (it.kind === 'cmdDimmer') {
+    const res = await window.launcherApi.toggleDimmer();
+    state.dimmerEnabled = Boolean(res?.enabled);
+    flashInline(state.dimmerEnabled ? '已开启深夜护眼暗屏' : '已关闭护眼暗屏', true);
   } else if (it.kind === 'window') {
     await window.launcherApi.focusWindow(it.win.hwnd);
   } else if (it.kind === 'module') {
@@ -617,6 +640,8 @@ window.launcherApi.onOpen((payload) => {
   if (Array.isArray(payload.apps)) state.apps = payload.apps;
   if (Array.isArray(payload.clips)) state.clips = payload.clips;
   state.keepAwake = Boolean(payload.keepAwake);
+  state.dimmerEnabled = Boolean(payload.dimmerEnabled);
+  state.desktopPeek = payload.desktopPeek || { active: false, count: 0 };
   state.selectedIds = [];
   state.query = '';
   elQuery.value = '';

@@ -2,6 +2,174 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 
+const RESERVED_WIN_NAMES = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+const CLIP_STAGE_DIR_NAME = '.clip-stage';
+const CLIP_STAGE_MAX_AGE_MS = 30 * 60 * 1000;
+const CLIP_STAGE_MAX_DIRS = 10;
+
+function sanitizeClipboardFileName(rawName, fallback = 'file') {
+  const base = path.basename(String(rawName || '').replace(/\\/g, '/'));
+  let cleaned = base.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/[. ]+$/g, '').trim();
+  if (!cleaned) cleaned = fallback;
+  const ext = path.extname(cleaned);
+  let stem = ext ? cleaned.slice(0, -ext.length) : cleaned;
+  if (!stem || RESERVED_WIN_NAMES.test(stem)) {
+    stem = `${stem || fallback}_file`;
+  }
+  const maxStemLen = Math.max(1, 120 - ext.length);
+  if (stem.length > maxStemLen) {
+    stem = stem.slice(0, maxStemLen).replace(/[. ]+$/g, '');
+  }
+  return `${stem}${ext}`;
+}
+
+function buildDropFilesBuffer(filePaths) {
+  const valid = (Array.isArray(filePaths) ? filePaths : [])
+    .filter((p) => typeof p === 'string' && p.trim())
+    .map((p) => path.resolve(p));
+  if (valid.length === 0) return null;
+  const header = Buffer.alloc(20);
+  header.writeUInt32LE(20, 0); // pFiles
+  header.writeInt32LE(0, 4);   // pt.x
+  header.writeInt32LE(0, 8);   // pt.y
+  header.writeUInt32LE(0, 12); // fNC
+  header.writeUInt32LE(1, 16); // fWide = TRUE (UTF-16LE)
+  const parts = [header];
+  for (const p of valid) {
+    parts.push(Buffer.from(`${p}\0`, 'utf16le'));
+  }
+  parts.push(Buffer.from('\0', 'utf16le'));
+  return Buffer.concat(parts);
+}
+
+function pruneStageDirs(stageRoot) {
+  try {
+    if (!fs.existsSync(stageRoot)) return;
+    const now = Date.now();
+    const entries = fs
+      .readdirSync(stageRoot, { withFileTypes: true })
+      .filter((d) => d.isDirectory())
+      .map((d) => {
+        const full = path.join(stageRoot, d.name);
+        let mtime = 0;
+        try { mtime = fs.statSync(full).mtimeMs; } catch { mtime = 0; }
+        return { full, mtime };
+      })
+      .sort((a, b) => b.mtime - a.mtime);
+
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      if (i >= CLIP_STAGE_MAX_DIRS || (e.mtime > 0 && now - e.mtime > CLIP_STAGE_MAX_AGE_MS)) {
+        try { fs.rmSync(e.full, { recursive: true, force: true }); } catch { /* ignore locked */ }
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function prepareNamedClipboardFile(srcPath, originalFileName, uploadsDir) {
+  if (!srcPath || !fs.existsSync(srcPath)) return null;
+  const resolvedSrc = path.resolve(srcPath);
+  const safeName = sanitizeClipboardFileName(originalFileName || path.basename(resolvedSrc), 'file');
+  const baseDir = uploadsDir ? path.resolve(uploadsDir) : path.dirname(resolvedSrc);
+  const stageRoot = path.join(baseDir, CLIP_STAGE_DIR_NAME);
+  fs.mkdirSync(stageRoot, { recursive: true });
+  const slotDir = path.join(stageRoot, `${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`);
+  fs.mkdirSync(slotDir, { recursive: true });
+  const targetPath = path.join(slotDir, safeName);
+  try {
+    fs.linkSync(resolvedSrc, targetPath);
+  } catch {
+    fs.copyFileSync(resolvedSrc, targetPath);
+  }
+  pruneStageDirs(stageRoot);
+  return targetPath;
+}
+
+let clipWin32Api = null;
+let clipWin32Attempted = false;
+function getClipboardWin32() {
+  if (process.platform !== 'win32') return null;
+  if (clipWin32Attempted) return clipWin32Api;
+  clipWin32Attempted = true;
+  try {
+    const koffi = require('koffi');
+    const kernel32 = koffi.load('kernel32.dll');
+    const user32 = koffi.load('user32.dll');
+    clipWin32Api = {
+      GlobalAlloc: kernel32.func('void *__stdcall GlobalAlloc(uint32_t uFlags, size_t dwBytes)'),
+      GlobalLock: kernel32.func('void *__stdcall GlobalLock(void *hMem)'),
+      GlobalUnlock: kernel32.func('bool __stdcall GlobalUnlock(void *hMem)'),
+      GlobalFree: kernel32.func('void *__stdcall GlobalFree(void *hMem)'),
+      RtlMoveMemory: kernel32.func('void __stdcall RtlMoveMemory(void *dst, const uint8_t *src, size_t len)'),
+      OpenClipboard: user32.func('bool __stdcall OpenClipboard(void *hWndNewOwner)'),
+      EmptyClipboard: user32.func('bool __stdcall EmptyClipboard()'),
+      SetClipboardData: user32.func('void *__stdcall SetClipboardData(uint32_t uFormat, void *hMem)'),
+      CloseClipboard: user32.func('bool __stdcall CloseClipboard()'),
+    };
+  } catch {
+    clipWin32Api = null;
+  }
+  return clipWin32Api;
+}
+
+function writeFilePathsToClipboard(filePaths) {
+  const win32 = getClipboardWin32();
+  if (!win32) return false;
+  const dropBuf = buildDropFilesBuffer(filePaths);
+  if (!dropBuf) return false;
+
+  const GMEM_MOVEABLE_ZEROINIT = 0x0042;
+  const CF_HDROP = 15;
+  const hMem = win32.GlobalAlloc(GMEM_MOVEABLE_ZEROINIT, dropBuf.length);
+  if (!hMem) return false;
+
+  const ptr = win32.GlobalLock(hMem);
+  if (!ptr) {
+    win32.GlobalFree(hMem);
+    return false;
+  }
+  try {
+    win32.RtlMoveMemory(ptr, dropBuf, dropBuf.length);
+  } catch {
+    win32.GlobalUnlock(hMem);
+    win32.GlobalFree(hMem);
+    return false;
+  }
+  win32.GlobalUnlock(hMem);
+
+  let opened = false;
+  for (let i = 0; i < 3; i++) {
+    if (win32.OpenClipboard(null)) {
+      opened = true;
+      break;
+    }
+    if (i < 2) {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    }
+  }
+  if (!opened) {
+    win32.GlobalFree(hMem);
+    return false;
+  }
+
+  let transferred = false;
+  try {
+    win32.EmptyClipboard();
+    const res = win32.SetClipboardData(CF_HDROP, hMem);
+    if (res) {
+      transferred = true; // Ownership now belongs to Windows; never GlobalFree(hMem).
+    }
+  } finally {
+    win32.CloseClipboard();
+  }
+  if (!transferred) {
+    win32.GlobalFree(hMem);
+  }
+  return transferred;
+}
+
 function computeBufferSampleSig(buf) {
   if (!buf || !buf.length) return '';
   const hash = crypto.createHash('sha1');
@@ -119,6 +287,24 @@ function createClipboardSync({ clipboard, nativeImage, getServerHandle, isQuitti
     return true;
   }
 
+  function writeFileFromPath(srcPath, originalFileName, uploadsDir) {
+    if (!srcPath || !fs.existsSync(srcPath)) return false;
+    try {
+      const stagedPath = prepareNamedClipboardFile(srcPath, originalFileName, uploadsDir);
+      if (!stagedPath) return false;
+      const ok = writeFilePathsToClipboard([stagedPath]);
+      if (ok) {
+        lastObservedText = '';
+        lastObservedImgSig = '';
+        sequence = readSequence();
+      }
+      return ok;
+    } catch (err) {
+      console.warn('[clipboard-sync] writeFileFromPath failed:', err?.message || err);
+      return false;
+    }
+  }
+
   function ignoreNextText(text) {
     if (typeof text === 'string') {
       lastObservedText = text.trim();
@@ -199,6 +385,9 @@ function createClipboardSync({ clipboard, nativeImage, getServerHandle, isQuitti
       } else if (clip.kind === 'image' && clip.storedName) {
         const imgPath = path.join(serverHandle.getUploadsDir(), path.basename(clip.storedName));
         writeImageFromPath(imgPath);
+      } else if (clip.kind === 'file' && clip.storedName) {
+        const filePath = path.join(serverHandle.getUploadsDir(), path.basename(clip.storedName));
+        writeFileFromPath(filePath, clip.fileName, serverHandle.getUploadsDir());
       }
     } catch (err) {
       console.warn('[clipboard-sync] write failed:', err.message);
@@ -214,9 +403,16 @@ function createClipboardSync({ clipboard, nativeImage, getServerHandle, isQuitti
     writeText,
     writeImageFromPath,
     writeImage,
+    writeFileFromPath,
     handleExternalClipAdded,
     cleanClipText,
   };
 }
 
-module.exports = { createClipboardSync, cleanClipText };
+module.exports = {
+  createClipboardSync,
+  cleanClipText,
+  sanitizeClipboardFileName,
+  buildDropFilesBuffer,
+  prepareNamedClipboardFile,
+};

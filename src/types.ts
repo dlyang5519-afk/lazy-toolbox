@@ -124,6 +124,7 @@ export interface AppSettings {
   pasteFileHotkey?: string;
   pinImageHotkey?: string;
   topmostHotkey?: string;
+  desktopPeekHotkey?: string;
   dock?: DockSettings;
   pushUrl: string;
   pushType: 'auto' | 'bark' | 'ntfy';
@@ -158,6 +159,8 @@ export interface HotkeyStatus {
   pinImageRegistered: boolean;
   topmostHotkey: string;
   topmostRegistered: boolean;
+  desktopPeekHotkey: string;
+  desktopPeekRegistered: boolean;
 }
 
 export interface LanAddress {

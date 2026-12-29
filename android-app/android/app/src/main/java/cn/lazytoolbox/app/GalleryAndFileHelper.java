@@ -145,6 +145,23 @@ public final class GalleryAndFileHelper {
         }
     }
 
+    public static void openFileDirect(Context ctx, File file, String fileName, String mimeType) {
+        String safeMime = guessMimeType(fileName, mimeType);
+        if ("application/vnd.android.package-archive".equalsIgnoreCase(safeMime)) {
+            try {
+                Uri uri = FileProvider.getUriForFile(ctx, getAuthority(ctx), file);
+                Intent intent = new Intent(Intent.ACTION_VIEW);
+                intent.setDataAndType(uri, safeMime);
+                intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(intent);
+                return;
+            } catch (Exception ignored) {
+                // fallback to chooser
+            }
+        }
+        openFileWithSystem(ctx, file, fileName, mimeType);
+    }
+
     public static void openFileWithSystem(Context ctx, File file, String fileName, String mimeType) {
         String safeMime = guessMimeType(fileName, mimeType);
         Uri uri = FileProvider.getUriForFile(ctx, getAuthority(ctx), file);

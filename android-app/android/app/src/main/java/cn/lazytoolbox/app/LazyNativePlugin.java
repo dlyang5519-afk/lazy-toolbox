@@ -42,6 +42,9 @@ public class LazyNativePlugin extends Plugin {
         if (call.hasOption("autoSaveImagesToGallery")) {
             LazyPrefs.setAutoSaveImages(ctx, Boolean.TRUE.equals(call.getBoolean("autoSaveImagesToGallery", true)));
         }
+        if (call.hasOption("autoSyncScreenshots")) {
+            LazyPrefs.setAutoSyncScreenshots(ctx, Boolean.TRUE.equals(call.getBoolean("autoSyncScreenshots", false)));
+        }
 
         if (LazyPrefs.isBgSyncEnabled(ctx) && !LazyPrefs.getPcOrigin(ctx).isEmpty()) {
             ClipboardSyncService.startIfEnabled(ctx);
@@ -436,6 +439,7 @@ public class LazyNativePlugin extends Plugin {
         status.put("pcOrigin", LazyPrefs.getPcOrigin(ctx));
         status.put("bgSyncEnabled", LazyPrefs.isBgSyncEnabled(ctx));
         status.put("autoSaveImagesToGallery", LazyPrefs.isAutoSaveImages(ctx));
+        status.put("autoSyncScreenshots", LazyPrefs.isAutoSyncScreenshots(ctx));
         status.put("serviceRunning", ClipboardSyncService.running);
         status.put("notificationsAllowed", NotificationManagerCompat.from(ctx).areNotificationsEnabled());
         status.put("exactAlarmAllowed", ReminderAlarmScheduler.canScheduleExact(ctx));

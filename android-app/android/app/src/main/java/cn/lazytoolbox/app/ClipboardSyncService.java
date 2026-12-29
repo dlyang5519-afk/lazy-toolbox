@@ -10,6 +10,9 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
+import android.database.ContentObserver;
+import android.database.Cursor;
+import android.net.Uri;
 import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
 import android.net.wifi.WifiManager;
@@ -17,30 +20,58 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.provider.MediaStore;
 import androidx.core.app.NotificationCompat;
 import org.json.JSONObject;
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
 import java.net.InetAddress;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.util.HashSet;
+import java.util.Locale;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public class ClipboardSyncService extends Service {
     private static final String CHANNEL_ID = "lazybox_sync";
+    private static final String CHANNEL_INCOMING = "lazybox_incoming";
+    private static final String CHANNEL_INCOMING_SILENT = "lazybox_incoming_silent";
     private static final int NOTIF_ID = 2048;
+    private static final int NOTIF_ID_URL_SILENT = 2100;
+    private static final AtomicInteger INCOMING_NOTIF_SEQ = new AtomicInteger(2101);
+    private static final Pattern HTTP_URL_PATTERN = Pattern.compile("https?://[^\\s\"'<>]+", Pattern.CASE_INSENSITIVE);
+    private static final long MAX_SCREENSHOT_BYTES = 15L * 1024L * 1024L;
+    private static final long MAX_PREFETCH_FILE_BYTES = 35L * 1024L * 1024L;
     public static volatile boolean running = false;
 
     private volatile boolean stopped = false;
+    private volatile boolean sseConnected = false;
     private Thread workerThread;
     private volatile HttpURLConnection activeConn;
     private volatile String activeOrigin = "";
     private Handler mainHandler;
+    private ExecutorService ioExecutor;
+    private ContentObserver screenshotObserver;
+    private volatile long baselineMaxImageId = 0L;
+    private final Set<Long> uploadedScreenshotIds = new HashSet<>();
+    private final Runnable screenshotScanRunnable = this::scheduleScreenshotScan;
+    private final Runnable restoreStatusRunnable = () -> {
+        if (!stopped && sseConnected) {
+            updateStatus("已连上电脑 · 复制自动同步");
+        }
+    };
 
     public static void startIfEnabled(Context ctx) {
         String origin = LazyPrefs.getPcOrigin(ctx);
@@ -67,6 +98,7 @@ public class ClipboardSyncService extends Service {
     public void onCreate() {
         super.onCreate();
         mainHandler = new Handler(Looper.getMainLooper());
+        ioExecutor = Executors.newSingleThreadExecutor();
         ensureChannel();
     }
 
@@ -76,6 +108,7 @@ public class ClipboardSyncService extends Service {
             stopSelf();
             return START_NOT_STICKY;
         }
+        updateScreenshotObserver();
         HttpURLConnection connection = activeConn;
         if (running && connection != null) {
             if (activeOrigin.equals(LazyPrefs.getPcOrigin(this))) return START_STICKY;
@@ -110,6 +143,12 @@ public class ClipboardSyncService extends Service {
     public void onDestroy() {
         stopped = true;
         running = false;
+        sseConnected = false;
+        unregisterScreenshotObserver();
+        if (mainHandler != null) {
+            mainHandler.removeCallbacks(screenshotScanRunnable);
+            mainHandler.removeCallbacks(restoreStatusRunnable);
+        }
         try {
             HttpURLConnection connection = activeConn;
             if (connection != null) connection.disconnect();
@@ -117,6 +156,9 @@ public class ClipboardSyncService extends Service {
         }
         if (workerThread != null) {
             workerThread.interrupt();
+        }
+        if (ioExecutor != null) {
+            ioExecutor.shutdownNow();
         }
         super.onDestroy();
     }
@@ -128,6 +170,8 @@ public class ClipboardSyncService extends Service {
 
     private void ensureChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+            if (nm == null) return;
             NotificationChannel ch = new NotificationChannel(
                 CHANNEL_ID,
                 "跨端剪贴板同步",
@@ -135,8 +179,24 @@ public class ClipboardSyncService extends Service {
             );
             ch.setShowBadge(false);
             ch.setSound(null, null);
-            NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-            if (nm != null) nm.createNotificationChannel(ch);
+            nm.createNotificationChannel(ch);
+
+            NotificationChannel incoming = new NotificationChannel(
+                CHANNEL_INCOMING,
+                "电脑发来的文件与链接",
+                NotificationManager.IMPORTANCE_HIGH
+            );
+            incoming.setDescription("点击通知可直接打开或安装电脑发来的文件与链接");
+            nm.createNotificationChannel(incoming);
+
+            NotificationChannel incomingSilent = new NotificationChannel(
+                CHANNEL_INCOMING_SILENT,
+                "剪贴板链接快捷入口",
+                NotificationManager.IMPORTANCE_LOW
+            );
+            incomingSilent.setShowBadge(false);
+            incomingSilent.setSound(null, null);
+            nm.createNotificationChannel(incomingSilent);
         }
     }
 
@@ -201,6 +261,7 @@ public class ClipboardSyncService extends Service {
                 if (code != 200) throw new IllegalStateException("SSE HTTP " + code);
 
                 failCount = 0;
+                sseConnected = true;
                 updateStatus("已连上电脑 · 复制自动同步");
 
                 try (BufferedReader reader = new BufferedReader(
@@ -246,6 +307,7 @@ public class ClipboardSyncService extends Service {
                     }
                 }
             } finally {
+                sseConnected = false;
                 try {
                     if (activeConn != null) activeConn.disconnect();
                 } catch (Exception ignored) {
@@ -287,6 +349,11 @@ public class ClipboardSyncService extends Service {
                     } catch (Exception ignored) {
                     }
                 });
+                String firstUrl = extractFirstHttpUrl(text);
+                if (firstUrl != null) {
+                    boolean silent = "pc-auto".equals(source);
+                    showUrlNotification(firstUrl, silent);
+                }
             } else if ("image".equals(kind)) {
                 long size = clip.optLong("size", 0);
                 String storedName = clip.optString("storedName", "");
@@ -315,9 +382,291 @@ public class ClipboardSyncService extends Service {
                     } catch (Exception ignored) {
                     }
                 }
+            } else if ("file".equals(kind)) {
+                long size = clip.optLong("size", 0);
+                String storedName = clip.optString("storedName", "");
+                String fileName = clip.optString("fileName", storedName);
+                String mimeType = clip.optString("mimeType", "application/octet-stream");
+                if (storedName.isEmpty()) return;
+                LazyPrefs.setLastSyncedClipId(this, id);
+
+                String url = origin + "/uploads/" + URLEncoder.encode(storedName, "UTF-8").replace("+", "%20");
+                String localPath = "";
+                if (size > 0 && size <= MAX_PREFETCH_FILE_BYTES) {
+                    try {
+                        File inDir = new File(getCacheDir(), "pc_incoming");
+                        CacheFiles.prepare(inDir);
+                        String safeName = GalleryAndFileHelper.sanitizeFileName(fileName, new File(storedName).getName());
+                        File dst = new File(inDir, safeName);
+                        PcHttpHelper.downloadToFile(url, dst);
+                        if (dst.exists() && dst.length() > 0) {
+                            localPath = dst.getAbsolutePath();
+                        }
+                    } catch (Exception ignored) {
+                        localPath = "";
+                    }
+                }
+                showIncomingFileNotification(fileName, mimeType, size, url, localPath);
             }
         } catch (Exception ignored) {
         }
+    }
+
+    private void updateScreenshotObserver() {
+        boolean wantWatch = LazyPrefs.isAutoSyncScreenshots(this)
+            && LazyPrefs.isBgSyncEnabled(this)
+            && RecentPhoneFilesHelper.hasStoragePermission(this);
+        if (!wantWatch) {
+            unregisterScreenshotObserver();
+            return;
+        }
+        if (screenshotObserver != null) return;
+        if (ioExecutor != null && !ioExecutor.isShutdown()) {
+            ioExecutor.execute(() -> baselineMaxImageId = queryCurrentMaxImageId());
+        }
+        screenshotObserver = new ContentObserver(mainHandler) {
+            @Override
+            public void onChange(boolean selfChange, Uri uri) {
+                if (stopped || mainHandler == null) return;
+                mainHandler.removeCallbacks(screenshotScanRunnable);
+                mainHandler.postDelayed(screenshotScanRunnable, 900L);
+            }
+        };
+        try {
+            getContentResolver().registerContentObserver(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                true,
+                screenshotObserver
+            );
+        } catch (Exception ignored) {
+            screenshotObserver = null;
+        }
+    }
+
+    private void unregisterScreenshotObserver() {
+        if (screenshotObserver == null) return;
+        try {
+            getContentResolver().unregisterContentObserver(screenshotObserver);
+        } catch (Exception ignored) {
+        }
+        screenshotObserver = null;
+    }
+
+    private long queryCurrentMaxImageId() {
+        try (Cursor c = getContentResolver().query(
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+            new String[]{MediaStore.MediaColumns._ID},
+            null,
+            null,
+            MediaStore.MediaColumns._ID + " DESC"
+        )) {
+            if (c != null && c.moveToFirst()) {
+                return c.getLong(0);
+            }
+        } catch (Exception ignored) {
+        }
+        return 0L;
+    }
+
+    private void scheduleScreenshotScan() {
+        if (stopped || ioExecutor == null || ioExecutor.isShutdown()) return;
+        ioExecutor.execute(this::scanAndUploadRecentScreenshots);
+    }
+
+    private void scanAndUploadRecentScreenshots() {
+        if (stopped || !sseConnected) return;
+        if (!LazyPrefs.isAutoSyncScreenshots(this) || !RecentPhoneFilesHelper.hasStoragePermission(this)) return;
+        String origin = LazyPrefs.getPcOrigin(this);
+        if (origin.isEmpty()) return;
+
+        long nowSec = System.currentTimeMillis() / 1000L;
+        long lastSavedId = LazyPrefs.getLastSyncedScreenshotId(this);
+
+        String[] projection = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+            ? new String[]{
+                MediaStore.MediaColumns._ID,
+                MediaStore.MediaColumns.DISPLAY_NAME,
+                MediaStore.MediaColumns.MIME_TYPE,
+                MediaStore.MediaColumns.SIZE,
+                MediaStore.MediaColumns.DATE_ADDED,
+                MediaStore.MediaColumns.RELATIVE_PATH
+            }
+            : new String[]{
+                MediaStore.MediaColumns._ID,
+                MediaStore.MediaColumns.DISPLAY_NAME,
+                MediaStore.MediaColumns.MIME_TYPE,
+                MediaStore.MediaColumns.SIZE,
+                MediaStore.MediaColumns.DATE_ADDED,
+                MediaStore.MediaColumns.DATA
+            };
+
+        String selection = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+            ? (MediaStore.MediaColumns.SIZE + " > 0 AND " + MediaStore.MediaColumns.IS_PENDING + " = 0")
+            : (MediaStore.MediaColumns.SIZE + " > 0");
+
+        try (Cursor c = getContentResolver().query(
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+            projection,
+            selection,
+            null,
+            MediaStore.MediaColumns.DATE_ADDED + " DESC"
+        )) {
+            if (c == null) return;
+            int idIdx = c.getColumnIndex(MediaStore.MediaColumns._ID);
+            int nameIdx = c.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME);
+            int mimeIdx = c.getColumnIndex(MediaStore.MediaColumns.MIME_TYPE);
+            int sizeIdx = c.getColumnIndex(MediaStore.MediaColumns.SIZE);
+            int addedIdx = c.getColumnIndex(MediaStore.MediaColumns.DATE_ADDED);
+            int pathIdx = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                ? c.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
+                : c.getColumnIndex(MediaStore.MediaColumns.DATA);
+
+            int checked = 0;
+            while (c.moveToNext() && checked < 3) {
+                checked++;
+                long id = idIdx >= 0 ? c.getLong(idIdx) : -1L;
+                if (id <= 0 || id <= baselineMaxImageId || id <= lastSavedId) continue;
+                synchronized (uploadedScreenshotIds) {
+                    if (uploadedScreenshotIds.contains(id)) continue;
+                }
+                long addedSec = addedIdx >= 0 ? c.getLong(addedIdx) : 0L;
+                if (addedSec > 0 && nowSec - addedSec > 25L) continue;
+
+                String name = nameIdx >= 0 ? c.getString(nameIdx) : "";
+                String relOrData = pathIdx >= 0 ? c.getString(pathIdx) : "";
+                String mime = mimeIdx >= 0 ? c.getString(mimeIdx) : "image/png";
+                long size = sizeIdx >= 0 ? c.getLong(sizeIdx) : 0L;
+
+                if (size <= 0 || size > MAX_SCREENSHOT_BYTES) continue;
+                // Strictly ignore images we saved from PC to avoid infinite sync loops.
+                if (relOrData != null && relOrData.contains("懒人工具箱")) continue;
+                if (!isScreenshotMatch(name, relOrData)) continue;
+
+                Uri itemUri = Uri.withAppendedPath(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, String.valueOf(id));
+                try (InputStream in = getContentResolver().openInputStream(itemUri)) {
+                    if (in == null) continue;
+                    String finalName = (name == null || name.trim().isEmpty())
+                        ? ("Screenshot_" + System.currentTimeMillis() + ".png")
+                        : name;
+                    String finalMime = GalleryAndFileHelper.guessMimeType(finalName, mime);
+                    PcHttpHelper.uploadStream(origin, in, finalName, finalMime, "android-screenshot");
+                    synchronized (uploadedScreenshotIds) {
+                        uploadedScreenshotIds.add(id);
+                    }
+                    LazyPrefs.setLastSyncedScreenshotId(this, id);
+                    if (id > baselineMaxImageId) baselineMaxImageId = id;
+                    updateStatus("已自动同步截图到电脑");
+                    mainHandler.removeCallbacks(restoreStatusRunnable);
+                    mainHandler.postDelayed(restoreStatusRunnable, 3500L);
+                } catch (Exception ignored) {
+                }
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static boolean isScreenshotMatch(String fileName, String relOrData) {
+        String p = relOrData == null ? "" : relOrData.toLowerCase(Locale.ROOT);
+        String n = fileName == null ? "" : fileName.toLowerCase(Locale.ROOT);
+        if (p.contains("screenshot") || p.contains("截屏") || p.contains("截图")) return true;
+        return n.startsWith("screenshot") || n.contains("screenshot_") || n.contains("截屏") || n.contains("截图");
+    }
+
+    private static String extractFirstHttpUrl(String raw) {
+        if (raw == null || raw.isEmpty()) return null;
+        Matcher m = HTTP_URL_PATTERN.matcher(raw);
+        if (!m.find()) return null;
+        String candidate = m.group().replaceAll("[),.;:!?，。；：！？】）]+$", "");
+        try {
+            URL u = new URL(candidate);
+            String proto = u.getProtocol();
+            if ("http".equalsIgnoreCase(proto) || "https".equalsIgnoreCase(proto)) {
+                return candidate;
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    private void showUrlNotification(String url, boolean silent) {
+        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+        if (nm == null) return;
+        int flagImmutable = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? PendingIntent.FLAG_IMMUTABLE : 0;
+        int notifId = silent ? NOTIF_ID_URL_SILENT : INCOMING_NOTIF_SEQ.getAndIncrement();
+        Intent open = new Intent(this, PcPushOpenActivity.class);
+        open.putExtra(PcPushOpenActivity.EXTRA_MODE, "url");
+        open.putExtra(PcPushOpenActivity.EXTRA_URL, url);
+        open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        PendingIntent pi = PendingIntent.getActivity(this, notifId, open, PendingIntent.FLAG_UPDATE_CURRENT | flagImmutable);
+
+        NotificationCompat.Builder builder = new NotificationCompat.Builder(
+            this,
+            silent ? CHANNEL_INCOMING_SILENT : CHANNEL_INCOMING
+        )
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle(silent ? "刚复制的链接 · 点击打开" : "电脑发来链接")
+            .setContentText(url)
+            .setAutoCancel(true)
+            .setContentIntent(pi)
+            .setPriority(silent ? NotificationCompat.PRIORITY_LOW : NotificationCompat.PRIORITY_HIGH);
+        if (silent) builder.setSilent(true);
+        nm.notify(notifId, builder.build());
+    }
+
+    private void showIncomingFileNotification(
+        String fileName,
+        String mimeType,
+        long sizeBytes,
+        String downloadUrl,
+        String localPath
+    ) {
+        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+        if (nm == null) return;
+        int flagImmutable = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? PendingIntent.FLAG_IMMUTABLE : 0;
+        int notifId = INCOMING_NOTIF_SEQ.getAndIncrement();
+
+        Intent open = new Intent(this, PcPushOpenActivity.class);
+        open.putExtra(PcPushOpenActivity.EXTRA_MODE, "file");
+        open.putExtra(PcPushOpenActivity.EXTRA_ACTION, "open");
+        open.putExtra(PcPushOpenActivity.EXTRA_URL, downloadUrl);
+        open.putExtra(PcPushOpenActivity.EXTRA_LOCAL_PATH, localPath);
+        open.putExtra(PcPushOpenActivity.EXTRA_FILE_NAME, fileName);
+        open.putExtra(PcPushOpenActivity.EXTRA_MIME_TYPE, mimeType);
+        open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        PendingIntent openPi = PendingIntent.getActivity(this, notifId * 2, open, PendingIntent.FLAG_UPDATE_CURRENT | flagImmutable);
+
+        Intent share = new Intent(this, PcPushOpenActivity.class);
+        share.putExtra(PcPushOpenActivity.EXTRA_MODE, "file");
+        share.putExtra(PcPushOpenActivity.EXTRA_ACTION, "share");
+        share.putExtra(PcPushOpenActivity.EXTRA_URL, downloadUrl);
+        share.putExtra(PcPushOpenActivity.EXTRA_LOCAL_PATH, localPath);
+        share.putExtra(PcPushOpenActivity.EXTRA_FILE_NAME, fileName);
+        share.putExtra(PcPushOpenActivity.EXTRA_MIME_TYPE, mimeType);
+        share.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        PendingIntent sharePi = PendingIntent.getActivity(this, notifId * 2 + 1, share, PendingIntent.FLAG_UPDATE_CURRENT | flagImmutable);
+
+        boolean isApk = fileName != null && fileName.toLowerCase(Locale.ROOT).endsWith(".apk");
+        String title = isApk ? "电脑发来安装包" : "电脑发来文件";
+        String body = (fileName == null || fileName.isEmpty() ? "新文件" : fileName)
+            + (sizeBytes > 0 ? "（" + formatFileSize(sizeBytes) + "）" : "")
+            + (isApk ? " · 点击直接安装" : " · 点击直接打开");
+
+        Notification notif = new NotificationCompat.Builder(this, CHANNEL_INCOMING)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setContentIntent(openPi)
+            .addAction(0, "转发", sharePi)
+            .build();
+        nm.notify(notifId, notif);
+    }
+
+    private static String formatFileSize(long bytes) {
+        if (bytes < 1024L) return bytes + " B";
+        if (bytes < 1024L * 1024L) return String.format(Locale.ROOT, "%.1f KB", bytes / 1024.0);
+        return String.format(Locale.ROOT, "%.1f MB", bytes / (1024.0 * 1024.0));
     }
 
     private void handleReminderResolved(String jsonStr) {
