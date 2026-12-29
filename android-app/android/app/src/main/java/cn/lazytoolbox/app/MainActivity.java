@@ -10,4 +10,10 @@ public class MainActivity extends BridgeActivity {
         super.onCreate(savedInstanceState);
         ClipboardSyncService.startIfEnabled(this);
     }
+
+    @Override
+    public void onResume() {
+        super.onResume();
+        ClipboardSyncService.startIfEnabled(this);
+    }
 }

@@ -668,7 +668,20 @@ function createWindowManager({ app, screen, getMainWindow }) {
         autoTopmost = Boolean(topRes?.ok && topRes?.topmost);
       }
 
-      const latestStyle = win32.GetWindowLongW(hwnd, GWL_EXSTYLE);
+      let latestStyle = win32.GetWindowLongW(hwnd, GWL_EXSTYLE);
+      if ((latestStyle & WS_EX_LAYERED) === 0) {
+        const prevStyle = latestStyle;
+        win32.SetWindowLongW(hwnd, GWL_EXSTYLE, prevStyle | WS_EX_LAYERED);
+        const applied = win32.SetLayeredWindowAttributes(hwnd, 0, 255, 0x00000002 /* LWA_ALPHA */);
+        if (!applied) {
+          win32.SetWindowLongW(hwnd, GWL_EXSTYLE, prevStyle);
+          if (autoTopmost) {
+            win32.SetWindowPos(hwnd, -2 /* HWND_NOTOPMOST */, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
+          }
+          return { ok: false, error: '该窗口不支持鼠标穿透' };
+        }
+        latestStyle = win32.GetWindowLongW(hwnd, GWL_EXSTYLE);
+      }
       win32.SetWindowLongW(hwnd, GWL_EXSTYLE, latestStyle | WS_EX_LAYERED | WS_EX_TRANSPARENT);
       win32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, SWP_FLAGS);
 
