@@ -11,6 +11,8 @@ export function validDate(value) {
 const range = (n, min, max, fallback) =>
   n == null || n === '' || !Number.isFinite(Number(n)) ? fallback : Math.min(max, Math.max(min, Math.trunc(n)));
 const hm = (value, fallback) => typeof value === 'string' && clock.test(value) ? value : fallback;
+const editable = ['enabled', 'title', 'note', 'times', 'intervalMinutes', 'dailyGoal', 'startTime',
+  'endTime', 'cycle', 'dayOfMonth', 'remindDaysBefore', 'targetDate', 'time'];
 
 export function reminderFields(input, previous, id, ts) {
   const data = { ...previous, ...input };
@@ -39,8 +41,9 @@ export function reminderFields(input, previous, id, ts) {
     rem.time = hm(data.time, '10:00');
   }
   if (!rem.enabled) clearSnooze(rem);
-  else for (const slot of Object.keys(snoozes(rem))) {
-    if (!validSlot(rem, slot)) clearSnooze(rem, slot);
+  else if (rem.snoozes || rem.snoozedUntil) {
+    const pending = Object.entries(snoozes(rem)).filter(([slot]) => validSlot(rem, slot));
+    saveSnoozes(rem, Object.fromEntries(pending));
   }
   return rem;
 }
@@ -61,10 +64,14 @@ export function snoozes(rem) {
 }
 
 // Keep the nearest pending slot readable by 1.1 clients.
-function saveSnoozes(rem, entries) {
+export function saveSnoozes(rem, entries) {
+  let nearest = null;
+  for (const slot of Object.keys(entries)) {
+    if (!nearest || entries[slot] < entries[nearest]) nearest = slot;
+  }
   rem.snoozes = entries;
-  rem.snoozeSlotKey = Object.keys(entries).sort((a, b) => entries[a] - entries[b])[0] || null;
-  rem.snoozedUntil = entries[rem.snoozeSlotKey] || null;
+  rem.snoozeSlotKey = nearest;
+  rem.snoozedUntil = entries[nearest] || null;
 }
 
 export function clearSnooze(rem, slot = '') {
@@ -73,15 +80,25 @@ export function clearSnooze(rem, slot = '') {
   saveSnoozes(rem, remaining);
 }
 
+export function markChecked(rem, slot, ts) {
+  (rem.checkins ||= {})[slot] = ts;
+  if (rem.slotTimes) delete rem.slotTimes[slot];
+  if (rem.snoozes?.[slot] || rem.snoozeSlotKey === slot) clearSnooze(rem, slot);
+}
+
 export function applyAction(state, action) {
   const { kind, ts, reminderId: id, slotKey, dateKey, delta, patch } = action;
   if (!Number.isSafeInteger(ts) || ts < 1 || ts > 8640000000000000 || !validId(action.opId)) throw Error('无效操作标识');
   if (kind === 'water') {
     if (!validDate(dateKey) || !Number.isSafeInteger(delta) || Math.abs(delta) > 100) throw Error('无效饮水记录');
     const count = Number(state.waterLogs[dateKey] || 0);
-    state.waterLogs[dateKey] = Number.isSafeInteger(action.legacyCount)
-      ? Math.max(count, action.legacyCount) : Math.max(0, count + delta);
-    if (delta > 0 && !action.legacyCount) {
+    if (action.legacyCount != null) {
+      if (!Number.isSafeInteger(action.legacyCount) || action.legacyCount < 0) throw Error('无效饮水记录');
+      state.waterLogs[dateKey] = Math.max(count, action.legacyCount);
+      return;
+    }
+    state.waterLogs[dateKey] = Math.max(0, count + delta);
+    if (delta > 0) {
       for (const rem of state.reminders) {
         if (rem.type !== 'water') continue;
         rem.lastDrinkAt = Math.max(rem.lastDrinkAt || 0, ts);
@@ -108,21 +125,35 @@ export function applyAction(state, action) {
   }
   if (!rem) return; // A concurrent delete wins over an old edit or alarm.
   if (kind === 'update') {
-    const next = state.reminders[index] = reminderFields(patch, rem, id, ts);
+    // A delayed title edit must not re-enable a disabled reminder, but an
+    // unrelated offline note still belongs to the user.
+    const changes = {};
+    const editedAt = { ...rem.editedAt };
+    for (const key of editable) {
+      if (!Object.hasOwn(patch ?? {}, key) || editedAt[key] > ts) continue;
+      changes[key] = patch[key];
+      editedAt[key] = ts;
+    }
+    if (!Object.keys(changes).length) return;
+    const next = state.reminders[index] = reminderFields(changes, rem, id, ts);
+    next.editedAt = editedAt;
     if (!next.enabled) return { reminderId: id, type: rem.type, at: ts };
     return;
   }
   if (!validSlot(rem, slotKey)) return;
+  // Out-of-order offline gestures must not undo a later explicit decision.
+  if (rem.slotTimes?.[slotKey] > ts || rem.checkins?.[slotKey] > ts) return;
   if (kind === 'checkin') {
-    rem.checkins ||= {};
     if (action.done === false) {
-      delete rem.checkins[slotKey];
+      (rem.slotTimes ||= {})[slotKey] = ts;
+      delete rem.checkins?.[slotKey];
       return;
     }
-    rem.checkins[slotKey] = ts;
-    clearSnooze(rem, slotKey);
+    markChecked(rem, slotKey, ts);
   } else {
-    if (!rem.enabled || rem.checkins?.[slotKey]) return;
+    if (!rem.enabled || rem.editedAt?.enabled > ts || rem.checkins?.[slotKey]) return;
+    if (rem.type === 'water' && (rem.lastDrinkAt >= ts || rem.snoozedAt > ts)) return;
+    if (rem.type !== 'water') (rem.slotTimes ||= {})[slotKey] = ts;
     const entries = rem.type === 'water' ? {} : snoozes(rem);
     rem.snoozedAt = Math.max(rem.snoozedAt || 0, ts);
     const until = ts + range(action.minutes, 1, 120, 10) * 60_000;

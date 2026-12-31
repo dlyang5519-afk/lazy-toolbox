@@ -7,12 +7,14 @@ contextBridge.exposeInMainWorld('lazyPopup', {
     ipcRenderer.on('popup:show', listener);
     return () => ipcRenderer.removeListener('popup:show', listener);
   },
-  action(type, event, extra) {
-    return ipcRenderer.invoke('popup:action', {
+  async action(type, event, extra) {
+    const result = await ipcRenderer.invoke('popup:action', {
       action: type,
       event,
       ...(extra || {}),
     });
+    if (!result.ok && type !== 'dismiss' && type !== 'openApp') throw Error(result.error);
+    return result;
   },
   setHover(hovering) {
     ipcRenderer.send('popup:hover', Boolean(hovering));

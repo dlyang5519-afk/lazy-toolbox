@@ -1,5 +1,4 @@
 import os from 'node:os';
-import QRCode from 'qrcode';
 
 const VIRTUAL_NAME_PATTERN =
   /(vethernet|wsl|hyper-v|clash|flclash|meta|mihomo|tun|tap|vmware|virtualbox|vbox|tailscale|zerotier|wireguard|bluetooth|loopback|isatap|teredo)/i;
@@ -21,8 +20,10 @@ function scoreCandidate(ifaceName, address) {
   return score;
 }
 
-export function getLanAddresses(port) {
-  const interfaces = os.networkInterfaces();
+export function getLanAddresses(port, strict = false) {
+  let interfaces;
+  try { interfaces = os.networkInterfaces(); }
+  catch (err) { if (strict) throw err; return []; }
   const candidates = [];
 
   for (const [name, list] of Object.entries(interfaces)) {
@@ -56,6 +57,7 @@ export function getLanAddresses(port) {
 
 export async function generateQrDataUrl(url) {
   try {
+    const { default: QRCode } = await import('qrcode');
     return await QRCode.toDataURL(url, {
       margin: 1,
       width: 260,
@@ -71,6 +73,8 @@ export async function generateQrDataUrl(url) {
   }
 }
 
+// Cache only the encoder work. Interface selection must reflect the current network.
+let lastQr;
 export async function getNetworkSnapshot(port, preferredIp) {
   const addresses = getLanAddresses(port);
   const selected =
@@ -83,7 +87,12 @@ export async function getNetworkSnapshot(port, preferredIp) {
       isLikelyVirtual: true,
     };
 
-  const qrDataUrl = await generateQrDataUrl(selected.url);
+  if (lastQr?.url !== selected.url) {
+    lastQr = { url: selected.url, value: generateQrDataUrl(selected.url) };
+  }
+  const entry = lastQr;
+  const qrDataUrl = await entry.value;
+  if (!qrDataUrl && lastQr === entry) lastQr = null;
   return {
     port,
     selectedUrl: selected.url,

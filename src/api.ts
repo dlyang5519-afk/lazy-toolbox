@@ -43,7 +43,7 @@ async function requestJson<T>(
       }
       throw Object.assign(new Error(message), { status: resp.status });
     }
-    return resp.json() as Promise<T>;
+    return await resp.json() as T;
   } finally {
     window.clearTimeout(timer);
   }
@@ -87,22 +87,30 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ text, pinned, ...(extra || {}) }),
     }),
-  uploadClipFile: (file: File | Blob, fileName?: string, caption = '', opId?: string) => {
+  uploadClipFile: async (file: File | Blob, fileName?: string, caption = '', opId?: string, replay = false) => {
+    if (replay && opId && file.size > 1024 * 1024) {
+      const origin = getServerOrigin();
+      const receipt = await requestJson<{ opId: string; clip: ClipItem | null; deleted: boolean }>(
+        '/api/clips/receipt', { method: 'POST', body: JSON.stringify({ opId }) }, 2500
+      ).catch(() => null); // Older PCs only support multipart.
+      if (origin !== getServerOrigin()) throw new DOMException('', 'AbortError');
+      if (receipt?.opId === opId && (receipt.clip?.id || (receipt.deleted && receipt.clip === null))) return receipt;
+    }
     const fd = new FormData();
+    if (opId) fd.append('opId', opId);
     if (file instanceof File) {
       fd.append('file', file, fileName || file.name);
     } else {
       fd.append('file', file, fileName || `image-${Date.now()}.png`);
     }
-    if (opId) fd.append('opId', opId);
     if (caption) fd.append('caption', caption);
-    return requestJson<{ clip: ClipItem }>(
+    return requestJson<{ clip: ClipItem | null }>(
       '/api/clips/upload',
       {
         method: 'POST',
         body: fd,
       },
-      30_000
+      Math.max(30_000, Math.min(300_000, Math.ceil(file.size / (1024 * 1024)) * 2000))
     );
   },
   updateClip: (id: string, payload: { pinned?: boolean; text?: string }) =>

@@ -1,207 +1,99 @@
-const fs = require('node:fs');
+const fs = require('node:fs/promises');
 const path = require('node:path');
+const { randomUUID } = require('node:crypto');
 const { buildPinyinKeys } = require('./modules/windows.cjs');
 
 const SKIP_NAME_RE =
   /(uninstall|卸载|帮助|readme|documentation|manual|license|website|主页|官网|修复|repair|release notes|更新日志|changelog|faq)/i;
 
-const ALLOWED_EXTS = new Set(['.lnk', '.url', '.exe']);
-
-function scanDir(dir, source, maxDepth, currentDepth, results) {
-  if (!dir || currentDepth > maxDepth) return;
-  let entries;
-  try {
-    entries = fs.readdirSync(dir, { withFileTypes: true });
-  } catch {
-    return;
-  }
-
+async function scanDir(dir, source, depth, found) {
+  if (!dir) return;
+  const entries = await fs.readdir(dir, {withFileTypes:true}).catch(() => []);
   for (const entry of entries) {
-    const fullPath = path.join(dir, entry.name);
-    if (entry.isDirectory()) {
-      if (currentDepth < maxDepth) {
-        scanDir(fullPath, source, maxDepth, currentDepth + 1, results);
-      }
-      continue;
-    }
-    if (!entry.isFile()) continue;
-
-    const ext = path.extname(entry.name).toLowerCase();
-    if (!ALLOWED_EXTS.has(ext)) continue;
-
-    const name = path.basename(entry.name, ext).trim();
-    if (!name || SKIP_NAME_RE.test(name)) continue;
-
-    results.push({ name, path: fullPath, source, ext });
+    const full = path.join(dir,entry.name);
+    if (entry.isDirectory() && depth) await scanDir(full,source,depth-1,found);
+    if (!entry.isFile() || !/\.(lnk|url|exe)$/i.test(entry.name)) continue;
+    const name = path.parse(entry.name).name.trim();
+    const key = name.toLowerCase();
+    if (name && !SKIP_NAME_RE.test(name) && !found.has(key)) found.set(key, {name,path:full,source});
   }
 }
 
-function createAppIndexer({ app, shell, dataDir }) {
-  const iconCache = new Map();
-  let cachedApps = [];
-  let lastScanAt = 0;
-  let usageMap = null;
-  let scanPromise = null;
+function sortApps(list) {
+  list.sort((a,b) => b.usage - a.usage || (a.source === b.source
+    ? a.name.localeCompare(b.name,'zh-CN') : a.source === 'desktop' ? -1 : 1));
+}
 
+function createAppIndexer({app, shell, dataDir}) {
+  let cachedApps = [], lastScanAt = 0, scanning, usage, writing;
   const usageFile = path.join(dataDir, 'launcher-usage.json');
-
   function loadUsage() {
-    if (usageMap) return usageMap;
-    try {
-      if (fs.existsSync(usageFile)) {
-        const parsed = JSON.parse(fs.readFileSync(usageFile, 'utf8'));
-        if (parsed && typeof parsed === 'object') {
-          usageMap = parsed;
-          return usageMap;
+    return usage ||= fs.readFile(usageFile,'utf8').then(JSON.parse)
+      .then(value => value && typeof value === 'object' && !Array.isArray(value) ? value : {})
+      .catch(() => ({}));
+  }
+
+  async function recordUsage(target) {
+    const counts = await loadUsage();
+    counts[target] = (Number(counts[target]) || 0) + 1;
+    const row = cachedApps.find(item => item.path === target);
+    if (row) { row.usage = counts[target]; sortApps(cachedApps); }
+    // Coalesce overlapping launches. One writer owns its temporary file.
+    if (writing) return writing;
+    writing = (async () => {
+      await fs.mkdir(dataDir,{recursive:true});
+      let content;
+      do {
+        content = JSON.stringify(counts);
+        const tmp = usageFile + '.' + randomUUID() + '.tmp';
+        try {
+          await fs.writeFile(tmp,content,{flag:'wx'});
+          await fs.rename(tmp,usageFile);
+        } catch (err) {
+          if (err.code !== 'EEXIST') await fs.unlink(tmp).catch(() => {});
+          break;
         }
-      }
-    } catch {
-      // ignore corrupt usage cache
-    }
-    usageMap = {};
-    return usageMap;
+      } while (content !== JSON.stringify(counts));
+    })().catch(() => {}).finally(() => { writing = null; });
+    await writing;
   }
 
-  function saveUsage() {
-    try {
-      fs.mkdirSync(dataDir, { recursive: true });
-      const tmp = `${usageFile}.${process.pid}.${Date.now()}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(usageMap || {}, null, 2), 'utf8');
-      fs.renameSync(tmp, usageFile);
-    } catch {
-      // ignore
-    }
-  }
-
-  function recordUsage(targetPath) {
-    const map = loadUsage();
-    map[targetPath] = (Number(map[targetPath]) || 0) + 1;
-    saveUsage();
-    cachedApps = cachedApps.map((item) =>
-      item.path === targetPath ? { ...item, usage: map[targetPath] } : item
-    );
-    sortApps(cachedApps);
-  }
-
-  function sortApps(list) {
-    list.sort((a, b) => {
-      if ((b.usage || 0) !== (a.usage || 0)) return (b.usage || 0) - (a.usage || 0);
-      if (a.source !== b.source) return a.source === 'desktop' ? -1 : 1;
-      return a.name.localeCompare(b.name, 'zh-CN');
-    });
-  }
-
-  function collectRoots() {
-    const roots = [];
-    try {
-      const userDesktop = app.getPath('desktop');
-      if (userDesktop) roots.push({ dir: userDesktop, source: 'desktop', maxDepth: 0 });
-    } catch {
-      // ignore
-    }
+  async function scan() {
+    const found = new Map();
+    // First occurrence wins, with the user's desktop taking precedence.
+    try { await scanDir(app.getPath('desktop'),'desktop',0,found); } catch {}
     if (process.platform === 'win32') {
-      roots.push({ dir: 'C:\\Users\\Public\\Desktop', source: 'desktop', maxDepth: 0 });
-      const appData = process.env.APPDATA;
-      if (appData) {
-        roots.push({
-          dir: path.join(appData, 'Microsoft', 'Windows', 'Start Menu', 'Programs'),
-          source: 'startmenu',
-          maxDepth: 3,
-        });
-      }
-      const programData = process.env.ProgramData;
-      if (programData) {
-        roots.push({
-          dir: path.join(programData, 'Microsoft', 'Windows', 'Start Menu', 'Programs'),
-          source: 'startmenu',
-          maxDepth: 3,
-        });
+      await scanDir('C:\\Users\\Public\\Desktop','desktop',0,found);
+      for (const root of [process.env.APPDATA,process.env.ProgramData]) {
+        if (root) await scanDir(path.join(root,'Microsoft','Windows','Start Menu','Programs'),'startmenu',3,found);
       }
     }
-    return roots;
-  }
-
-  async function loadIconDataUrl(filePath) {
-    if (iconCache.has(filePath)) return iconCache.get(filePath);
-    try {
-      const img = await app.getFileIcon(filePath, { size: 'normal' });
-      const url = img && !img.isEmpty() ? img.toDataURL() : '';
-      iconCache.set(filePath, url);
-      return url;
-    } catch {
-      iconCache.set(filePath, '');
-      return '';
+    const counts = await loadUsage();
+    const old = new Map(cachedApps.map(a => [a.path,a]));
+    const list = [...found.values()];
+    for (let i=0; i<list.length; i+=12) {
+      await Promise.all(list.slice(i,i+12).map(async item => {
+        const prev = old.get(item.path);
+        if (prev?.icon) return Object.assign(item,prev);
+        Object.assign(item,buildPinyinKeys(item.name));
+        try {
+          const img = await app.getFileIcon(item.path, {size:'normal'});
+          item.icon = img && !img.isEmpty() ? img.toDataURL() : '';
+        } catch { item.icon = ''; }
+      }));
+      await new Promise(setImmediate);
     }
-  }
-
-  async function runScan() {
-    const raw = [];
-    for (const root of collectRoots()) {
-      scanDir(root.dir, root.source, root.maxDepth, 0, raw);
-    }
-
-    // Desktop wins over Start Menu on duplicate display name
-    const dedup = new Map();
-    for (const item of raw) {
-      const key = item.name.toLowerCase();
-      const existing = dedup.get(key);
-      if (!existing || (existing.source !== 'desktop' && item.source === 'desktop')) {
-        dedup.set(key, item);
-      }
-    }
-
-    const usage = loadUsage();
-    const list = Array.from(dedup.values()).map((item) => {
-      const py = buildPinyinKeys(item.name);
-      return {
-        name: item.name,
-        path: item.path,
-        source: item.source,
-        usage: Number(usage[item.path]) || 0,
-        icon: iconCache.get(item.path) || '',
-        pinyinFull: py.pinyinFull,
-        pinyinInitials: py.pinyinInitials,
-      };
-    });
-
+    for (const item of list) item.usage = Number(counts[item.path]) || 0;
     sortApps(list);
-
-    // Load icons in small concurrent batches so we never spike CPU/IO
-    const batchSize = 12;
-    for (let i = 0; i < list.length; i += batchSize) {
-      const batch = list.slice(i, i + batchSize);
-      await Promise.all(
-        batch.map(async (item) => {
-          if (!item.icon) {
-            item.icon = await loadIconDataUrl(item.path);
-          }
-        })
-      );
-    }
-
     cachedApps = list;
     lastScanAt = Date.now();
-    return cachedApps;
+    return list;
   }
 
-  async function getApps(forceRefresh = false) {
-    const stale = Date.now() - lastScanAt > 5 * 60_000;
-    if (!forceRefresh && cachedApps.length > 0 && !stale) {
-      return cachedApps;
-    }
-    if (scanPromise) return scanPromise;
-    scanPromise = runScan().finally(() => {
-      scanPromise = null;
-    });
-    return scanPromise;
-  }
-
-  function getCachedApps() {
-    return cachedApps;
-  }
-
-  function isStale() {
-    return cachedApps.length === 0 || Date.now() - lastScanAt > 5 * 60_000;
+  const isStale = () => !lastScanAt || Date.now()-lastScanAt > 300000;
+  async function getApps(force = false) {
+    if (!force && !isStale()) return cachedApps;
+    return scanning ||= scan().finally(() => { scanning = null; });
   }
 
   async function launchApp(targetPath) {
@@ -209,24 +101,15 @@ function createAppIndexer({ app, shell, dataDir }) {
     try {
       const errMsg = await shell.openPath(targetPath);
       if (errMsg) return { ok: false, error: errMsg };
-      recordUsage(targetPath);
+      await recordUsage(targetPath);
       return { ok: true };
     } catch (err) {
       return { ok: false, error: err?.message || '启动失败' };
     }
   }
 
-  function warmUp() {
-    getApps(false).catch(() => {});
-  }
-
-  return {
-    getApps,
-    getCachedApps,
-    isStale,
-    launchApp,
-    warmUp,
-  };
+  return { getApps, getCachedApps: () => cachedApps, isStale, launchApp,
+    warmUp: () => getApps().catch(() => {}) };
 }
 
 module.exports = { createAppIndexer };

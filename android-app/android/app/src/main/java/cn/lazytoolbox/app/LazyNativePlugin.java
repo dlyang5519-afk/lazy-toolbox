@@ -24,11 +24,11 @@ import org.json.JSONObject;
 import java.io.File;
 import java.io.InputStream;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 
 @CapacitorPlugin(name = "LazyNative")
 public class LazyNativePlugin extends Plugin {
-    private final ExecutorService executor = Executors.newCachedThreadPool();
+    private final ExecutorService executor = SyncQueue.pool(3);
+    private final SyncQueue clipboard = new SyncQueue();
 
     @PluginMethod
     public void configureSync(PluginCall call) {
@@ -184,13 +184,14 @@ public class LazyNativePlugin extends Plugin {
             }
             ClipData.Item item = clip.getItemAt(0);
             Uri uri = item.getUri();
-            CharSequence cs = item.coerceToText(ctx);
+            CharSequence cs = uri == null ? item.coerceToText(ctx) : item.getText();
             String text = cs == null ? "" : cs.toString().trim();
 
-            executor.execute(() -> {
+            clipboard.request(() -> {
                 if (uri != null) {
                     String sig = "u:" + uri.toString();
-                    if (onlyIfChanged && sig.equals(LazyPrefs.getLastSentSignature(ctx))) {
+                    if (onlyIfChanged && LazyPrefs.skipImagePush(GalleryAndFileHelper.getAuthority(ctx),
+                        uri.getAuthority(), uri.getPath(), sig, LazyPrefs.getLastSentSignature(ctx))) {
                         call.resolve(new JSObject().put("ok", false).put("skipped", true));
                         return;
                     }
@@ -215,7 +216,7 @@ public class LazyNativePlugin extends Plugin {
                     call.resolve(new JSObject().put("ok", false).put("empty", true));
                     return;
                 }
-                String sig = "t:" + text.hashCode();
+                String sig = LazyPrefs.textSignature(text);
                 if (onlyIfChanged && sig.equals(LazyPrefs.getLastSentSignature(ctx))) {
                     call.resolve(new JSObject().put("ok", false).put("skipped", true));
                     return;
@@ -308,7 +309,8 @@ public class LazyNativePlugin extends Plugin {
             title,
             body,
             ReminderAlarmScheduler.getTodayKey() + "|test",
-            true
+            true,
+            System.currentTimeMillis()
         );
         call.resolve(new JSObject().put("ok", true));
     }
@@ -428,9 +430,8 @@ public class LazyNativePlugin extends Plugin {
 
     private File downloadTempFile(String url, String fileName) throws Exception {
         File dir = new File(getContext().getCacheDir(), "shared_files");
-        CacheFiles.prepare(dir);
         String safeName = GalleryAndFileHelper.sanitizeFileName(fileName, "file_" + System.currentTimeMillis());
-        File dest = new File(dir, safeName);
+        File dest = CacheFiles.target(dir, safeName);
         return PcHttpHelper.downloadToFile(url, dest);
     }
 

@@ -21,7 +21,7 @@ function createRecentFilesManager({ app, shell }) {
     }
   }
 
-  function pushCandidate(map, fullPath, fallbackLabel) {
+  async function pushCandidate(map, fullPath, fallbackLabel) {
     if (!fullPath || typeof fullPath !== 'string') return;
     const normalized = path.normalize(fullPath);
     const key = normalized.toLowerCase();
@@ -32,7 +32,7 @@ function createRecentFilesManager({ app, shell }) {
     if (SKIP_EXTS.has(ext)) return;
 
     try {
-      const stat = fs.statSync(normalized);
+      const stat = await fs.promises.stat(normalized);
       if (!stat.isFile()) return;
       map.set(key, {
         name: base,
@@ -46,66 +46,47 @@ function createRecentFilesManager({ app, shell }) {
     }
   }
 
-  function scanFlatDir(map, dir, label) {
-    if (!dir) return;
-    try {
-      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-        if (!entry.isFile()) continue;
-        pushCandidate(map, path.join(dir, entry.name), label);
+  let snapshot, expiresAt = 0, scanning, requested = 30;
+  async function scan() {
+    const map = new Map();
+    async function visit(dir, label) {
+      if (!dir) return;
+      const entries = await fs.promises.readdir(dir, { withFileTypes: true }).catch(() => []);
+      // Bound outstanding stats, and yield between batches of synchronous COM calls.
+      for (let i = 0; i < entries.length; i += 16) {
+        await Promise.all(entries.slice(i, i+16).map(async entry => {
+          if (!entry.isFile()) return;
+          const full = path.join(dir,entry.name);
+          if (label) return pushCandidate(map, full, label);
+          if (path.extname(entry.name).toLowerCase() !== '.lnk') return;
+          try { await pushCandidate(map, shell.readShortcutLink(full)?.target); } catch {}
+        }));
+        await new Promise(setImmediate);
       }
-    } catch {
-      // ignore
     }
+    for (const [key,label] of [['downloads','下载'], ['desktop','桌面']]) {
+      try { await visit(app.getPath(key), label); } catch {}
+    }
+    if (process.platform === 'win32' && process.env.APPDATA) {
+      await visit(path.join(process.env.APPDATA, 'Microsoft', 'Windows', 'Recent'));
+    }
+    const sorted = [...map.values()].sort((a,b) => b.mtimeMs - a.mtimeMs);
+    const live = new Set(sorted.slice(0,60).map(item => item.path));
+    for (const key of iconCache.keys()) if (!live.has(key)) iconCache.delete(key);
+    snapshot = sorted.slice(0, Math.max(60,requested)).map(item => ({item}));
+    expiresAt = Date.now() + 1000;
   }
 
   async function getRecentFiles(limit = 30) {
-    const map = new Map();
-
-    try {
-      scanFlatDir(map, app.getPath('downloads'), '下载');
-    } catch {
-      // ignore
+    if (!snapshot || Date.now() >= expiresAt || limit > Math.max(60,requested)) {
+      requested = scanning ? Math.max(limit,requested) : limit;
+      scanning ||= scan().finally(() => { scanning = null; });
+      await scanning;
     }
-    try {
-      scanFlatDir(map, app.getPath('desktop'), '桌面');
-    } catch {
-      // ignore
-    }
-
-    if (process.platform === 'win32' && process.env.APPDATA) {
-      const recentDir = path.join(process.env.APPDATA, 'Microsoft', 'Windows', 'Recent');
-      try {
-        const entries = fs.readdirSync(recentDir, { withFileTypes: true });
-        for (const entry of entries) {
-          if (!entry.isFile() || path.extname(entry.name).toLowerCase() !== '.lnk') continue;
-          try {
-            const info = shell.readShortcutLink(path.join(recentDir, entry.name));
-            if (info?.target) pushCandidate(map, info.target, '');
-          } catch {
-            // ignore broken shortcut
-          }
-        }
-      } catch {
-        // ignore
-      }
-    }
-
-    const sorted = Array.from(map.values())
-      .sort((a, b) => b.mtimeMs - a.mtimeMs)
-      .slice(0, limit);
-
-    const out = [];
-    for (const item of sorted) {
-      const icon = await getIcon(item.path);
-      const py = buildPinyinKeys(item.name);
-      out.push({
-        ...item,
-        icon,
-        pinyinFull: py.pinyinFull,
-        pinyinInitials: py.pinyinInitials,
-      });
-    }
-    return out;
+    return Promise.all(snapshot.slice(0,limit).map(entry => {
+      const { item } = entry;
+      return entry.result ||= getIcon(item.path).then(icon => ({ ...item, icon, ...buildPinyinKeys(item.name) }));
+    }));
   }
 
   return { getRecentFiles };

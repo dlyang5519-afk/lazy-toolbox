@@ -1,169 +1,80 @@
-import fs from 'node:fs';
+import fs from 'node:fs/promises';
 import path from 'node:path';
-import multer from 'multer';
+import { createId, getMediaTmpDir, getUploadsDir } from '../store.mjs';
+import { singleUpload, sendStoredFile } from '../upload.mjs';
 import {
-  createId,
-  ensureDirs,
-  getMediaTmpDir,
-  getUploadsDir,
-  readDb,
-} from '../store.mjs';
-import {
+  activeMedia,
   compressVideoFile,
   convertVideoToGif,
   extractAudioFile,
   findFfmpegPath,
   getMediaItem,
+  mediaJob,
 } from '../media.mjs';
 
-function fixLatin1Filename(name = '') {
-  try {
-    const decoded = Buffer.from(name, 'latin1').toString('utf8');
-    if (/[\u4e00-\u9fff]/.test(decoded)) return decoded;
-    return name;
-  } catch {
-    return name;
-  }
-}
-
-export function registerMediaRoutes(app, ctx) {
-  const { broadcast, insertClip } = ctx;
-
-  const mediaStorage = multer.diskStorage({
-    destination: (_req, _file, cb) => {
-      ensureDirs();
-      cb(null, getMediaTmpDir());
-    },
-    filename: (_req, file, cb) => {
-      const ext = path.extname(file.originalname || '').slice(0, 16);
-      cb(null, `${createId('src')}${ext.replace(/[^a-zA-Z0-9._-]/g, '')}`);
-    },
-  });
-  const mediaUpload = multer({
-    storage: mediaStorage,
-    limits: { fileSize: 1024 * 1024 * 1024 },
-  });
-
-  app.get('/api/media/capabilities', (_req, res) => {
+export function registerMediaRoutes(app, { insertClip }) {
+  app.get('/api/media/capabilities', async (_req, res) => {
     res.json({
-      ffmpegAvailable: Boolean(findFfmpegPath()),
+      ffmpegAvailable: Boolean(await findFfmpegPath()),
       formats: ['mp3', 'm4a', 'wav'],
       features: ['audio', 'video-compress', 'gif'],
     });
   });
 
-  app.post('/api/media/extract', mediaUpload.single('file'), async (req, res) => {
-    if (!req.file) return res.status(400).json({ error: '未收到音视频文件' });
-    const inputPath = req.file.path;
-    try {
-      const originalName = fixLatin1Filename(req.file.originalname || req.file.filename);
-      const format = ['mp3', 'm4a', 'wav'].includes(req.body?.format) ? req.body.format : 'mp3';
-      const quality = req.body?.quality === 'high' ? 'high' : 'standard';
-      const result = await extractAudioFile({ inputPath, originalName, format, quality });
-      res.status(201).json(result);
-    } catch (err) {
-      res.status(err?.status || 500).json({ error: err?.message || '提取失败' });
-    } finally {
+  const upload = singleUpload(getMediaTmpDir, 'src', 1024, { active: activeMedia });
+  function route(name, convert, missing, failure) {
+    app.post('/api/media/' + name, upload, mediaJob(async (req, res) => {
+      if (!req.file) return res.status(400).json({ error: missing });
+      const controller = new AbortController();
+      const cancel = () => controller.abort();
+      res.once('close', cancel);
+      const { path: inputPath, originalname: originalName } = req.file;
+      let result, error;
       try {
-        if (fs.existsSync(inputPath)) fs.unlinkSync(inputPath);
-      } catch {
-        // ignore
+        if (res.destroyed) return;
+        result = await convert({ ...req.body, inputPath, originalName, signal: controller.signal });
+      } catch (err) {
+        error = err;
+      } finally {
+        res.off('close', cancel);
+        await fs.unlink(inputPath).catch(() => {});
       }
-    }
-  });
-
-  app.post('/api/media/video-compress', mediaUpload.single('file'), async (req, res) => {
-    if (!req.file) return res.status(400).json({ error: '未收到视频文件' });
-    const inputPath = req.file.path;
-    try {
-      const originalName = fixLatin1Filename(req.file.originalname || req.file.filename);
-      const preset = ['wechat', 'half', 'remux'].includes(req.body?.preset)
-        ? req.body.preset
-        : 'wechat';
-      const mute = req.body?.mute === '1' || req.body?.mute === 'true' || req.body?.mute === true;
-      const result = await compressVideoFile({ inputPath, originalName, preset, mute });
+      if (res.destroyed) return;
+      if (error) return res.status(error.status || 500).json({ error: error.message || failure });
       res.status(201).json(result);
-    } catch (err) {
-      res.status(err?.status || 500).json({ error: err?.message || '视频处理失败' });
-    } finally {
-      try {
-        if (fs.existsSync(inputPath)) fs.unlinkSync(inputPath);
-      } catch {
-        // ignore
-      }
-    }
-  });
+    }));
+  }
 
-  app.post('/api/media/gif', mediaUpload.single('file'), async (req, res) => {
-    if (!req.file) return res.status(400).json({ error: '未收到视频文件' });
-    const inputPath = req.file.path;
-    try {
-      const originalName = fixLatin1Filename(req.file.originalname || req.file.filename);
-      const startSec = Number(req.body?.startSec) || 0;
-      const durationSec = Number(req.body?.durationSec) || 5;
-      const preset = req.body?.preset === 'hd' ? 'hd' : 'sticker';
-      const result = await convertVideoToGif({
-        inputPath,
-        originalName,
-        startSec,
-        durationSec,
-        preset,
-      });
-      res.status(201).json(result);
-    } catch (err) {
-      res.status(err?.status || 500).json({ error: err?.message || '表情包生成失败' });
-    } finally {
-      try {
-        if (fs.existsSync(inputPath)) fs.unlinkSync(inputPath);
-      } catch {
-        // ignore
-      }
-    }
-  });
+  route('extract', extractAudioFile, '未收到音视频文件', '提取失败');
+  route('video-compress', compressVideoFile, '未收到视频文件', '视频处理失败');
+  route('gif', convertVideoToGif, '未收到视频文件', '表情包生成失败');
 
-  app.get('/api/media/download/:id', (req, res) => {
+  app.get('/api/media/download/:id', (req, res, next) => {
     const item = getMediaItem(req.params.id);
     if (!item) return res.status(404).send('文件不存在或已过期');
-    const encodedName = encodeURIComponent(item.fileName);
-    const forceDownload = req.query.download === '1';
-    res.setHeader('Content-Type', item.mimeType);
-    res.setHeader(
-      'Content-Disposition',
-      `${forceDownload ? 'attachment' : 'inline'}; filename*=UTF-8''${encodedName}`
-    );
-    res.sendFile(item.fullPath);
+    item.readers++;
+    res.once('close', () => item.readers--);
+    sendStoredFile(req, res, next, item.fullPath, item.fileName, item.mimeType);
   });
 
-  app.post('/api/media/to-clip/:id', async (req, res) => {
+  app.post('/api/media/to-clip/:id', mediaJob(async (req, res) => {
     const item = getMediaItem(req.params.id);
     if (!item) return res.status(404).json({ error: '文件不存在或已过期' });
-
-    ensureDirs();
-    const storedName = `${createId('f')}.${item.format}`;
+    const storedName = createId('f') + '.' + item.format;
     const destPath = path.join(getUploadsDir(), storedName);
-    await fs.promises.copyFile(item.fullPath, destPath);
+    item.readers++;
+    try {
+      await fs.mkdir(getUploadsDir(), { recursive: true });
+      await fs.copyFile(item.fullPath, destPath, fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE);
+    } catch (err) {
+      if (err.code === 'ENOENT') return res.status(404).json({ error: '文件不存在或已过期' });
+      throw err;
+    } finally {
+      item.readers--;
+    }
 
-    const db = readDb();
-    const expireDays = Number(db.settings.autoExpireDays) || 7;
-    const now = Date.now();
-    const clip = {
-      id: createId('clip'),
-      kind: item.kind === 'image' ? 'image' : 'file',
-      text: '',
-      fileName: item.fileName,
-      storedName,
-      mimeType: item.mimeType,
-      size: item.size,
-      createdAt: now,
-      expiresAt: now + expireDays * 86_400_000,
-      pinned: false,
-      source: 'media-workshop',
-    };
-
-    insertClip(clip);
-
-    broadcast('clips:changed', { at: now });
-    broadcast('clip:created', { clip, source: 'media-workshop' });
+    const { kind, fileName, mimeType, size } = item;
+    const clip = insertClip({ kind, fileName, storedName, mimeType, size, source: 'media-workshop' });
     res.status(201).json({ clip });
-  });
+  }));
 }

@@ -70,7 +70,7 @@ export function registerSoftwareRoutes(app) {
 
     mutateDb((db) => {
       db.software.push(item);
-    });
+    }, ['software']);
 
     const release = isGithub ? await getRepoRelease(repo, { force: true }) : null;
     res.status(201).json({ item: { ...item, release } });
@@ -81,7 +81,7 @@ export function registerSoftwareRoutes(app) {
     let removed = false;
     mutateDb((db) => {
       const target = db.software.find((s) => s.id === id);
-      if (!target) return;
+      if (!target) return false;
       db.software = db.software.filter((s) => s.id !== id);
       removed = true;
       if (target.builtin) {
@@ -92,7 +92,7 @@ export function registerSoftwareRoutes(app) {
           db.dismissedBuiltinSoftwareIds.push(id);
         }
       }
-    });
+    }, ['software','dismissedBuiltinSoftwareIds']);
     if (!removed) return res.status(404).json({ error: '软件不存在' });
     res.json({ ok: true });
   });

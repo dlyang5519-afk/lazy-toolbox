@@ -102,8 +102,7 @@ public class PcPushOpenActivity extends Activity {
         new Thread(() -> {
             try {
                 File dir = new File(getCacheDir(), "pc_incoming");
-                CacheFiles.prepare(dir);
-                File dest = new File(dir, safeName);
+                File dest = CacheFiles.target(dir, safeName);
                 PcHttpHelper.downloadToFile(downloadUrl, dest);
                 mainHandler.post(() -> {
                     dispatchFile(dest, fileName, mimeType, shareMode);

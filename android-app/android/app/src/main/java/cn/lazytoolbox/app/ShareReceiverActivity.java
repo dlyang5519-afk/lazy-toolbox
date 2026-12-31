@@ -77,7 +77,7 @@ public class ShareReceiverActivity extends Activity {
             String opId = java.util.UUID.randomUUID().toString();
             try {
                 PcHttpHelper.postTextClip(origin, text, "android-share", openOnPc, opId);
-                LazyPrefs.setLastSentSignature(this, "t:" + text.hashCode());
+                LazyPrefs.setLastSentSignature(this, LazyPrefs.textSignature(text));
                 toastAndFinish(openOnPc ? "已在电脑打开" : "已发到电脑，直接 Ctrl+V");
             } catch (Exception e) {
                 LazyPrefs.enqueuePendingShare(this, text, openOnPc, opId);

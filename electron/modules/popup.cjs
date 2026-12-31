@@ -1,4 +1,5 @@
 const path = require('node:path');
+const { randomUUID } = require('node:crypto');
 
 const POPUP_WIDTH = 380;
 const POPUP_HEIGHT = 158;
@@ -91,7 +92,7 @@ function createPopupManager({
       clearTimeout(popupDismissTimer);
       popupDismissTimer = null;
     }
-    if (!currentPopupEvent || popupHovering) return;
+    if (!currentPopupEvent || popupHovering || resolvingSelf) return;
     const delay = typeof customMs === 'number' ? customMs : getTimeoutMs(currentPopupEvent);
     popupDismissTimer = setTimeout(() => advance(), delay);
   }
@@ -133,9 +134,10 @@ function createPopupManager({
       if (isSameEvent(currentPopupEvent, event)) return;
       if (popupQueue.some((item) => isSameEvent(item, event))) return;
     }
+    event = { ...event, popupId: randomUUID() };
     if (currentPopupEvent) {
-      if (event.isTest) {
-        popupQueue.unshift(event);
+      if (event.isTest && !resolvingSelf && !popupAdvanceTimer) {
+        popupQueue.unshift(event, currentPopupEvent);
         advance();
         return;
       }
@@ -155,7 +157,7 @@ function createPopupManager({
 
   function matchesResolved(evt, resolved) {
     if (!evt || !resolved || evt.isTest) return false;
-    if (!resolved.reminderId && resolved.type === 'water' && evt.type === 'water') return true;
+    if (!resolved.reminderId && resolved.type === 'water' && evt.type === 'water') return !(resolved.at < evt.firedAt);
     if (resolved.reminderId && evt.reminderId === resolved.reminderId) {
       return !resolved.slotKey || evt.slotKey === resolved.slotKey;
     }
@@ -176,7 +178,8 @@ function createPopupManager({
     const resp = await fetch(`${appUrl}${endpoint}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body || {}),
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(8000),
     });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     return resp.json().catch(() => ({}));
@@ -199,6 +202,8 @@ function createPopupManager({
       const action = payload?.action;
       if (resolvingSelf || popupAdvanceTimer) return { ok: false };
       const evt = currentPopupEvent;
+      const sent = payload?.event;
+      if (!isSameEvent(evt, sent) || sent.firedAt !== evt.firedAt || sent.popupId !== evt.popupId) return { ok: false };
 
       if (action === 'dismiss') {
         advance();
@@ -209,62 +214,42 @@ function createPopupManager({
         advance();
         return { ok: true };
       }
-      if (!evt) return { ok: false };
-
-      if (action === 'complete') {
+      if (!['complete', 'snooze'].includes(action)) return { ok: false };
+      clearTimers();
+      resolvingSelf = true;
+      const minutes = Math.min(Math.max(Number(payload?.minutes) || 10, 1), 120);
+      const { slotKey, popupId: opId } = evt;
+      const route = '/api/reminders/' + encodeURIComponent(evt.reminderId);
+      let feedback;
+      try {
         if (evt.isTest) {
-          clearTimers();
-          popupAdvanceTimer = setTimeout(advance, 800);
-          return { ok: true, feedback: '测试成功！平时点这一下就行' };
+          feedback = action === 'complete' ? '测试成功！平时点这一下就行' : `测试：已模拟 ${minutes} 分钟后再提醒`;
+        } else if (action === 'snooze') {
+          await postLocalJson(route + '/snooze', { minutes, slotKey, opId });
+          feedback = `${minutes} 分钟后再提醒`;
+        } else if (evt.type === 'water') {
+          const data = await postLocalJson('/api/water/log', { delta: 1, opId });
+          feedback = `已记 +1 杯（今日 ${data.count ?? 1} 杯）`;
+        } else {
+          await postLocalJson(route + '/checkin', { slotKey, done: true, opId });
+          feedback = evt.type === 'med' ? '已打卡吃药' : '已标记处理';
         }
-        resolvingSelf = true;
-        try {
-          if (evt.type === 'water') {
-            const data = await postLocalJson('/api/water/log', { delta: 1 });
-            clearTimers();
-            popupAdvanceTimer = setTimeout(advance, 750);
-            return { ok: true, feedback: `已记 +1 杯（今日 ${data.count ?? 1} 杯）` };
-          }
-          await postLocalJson(`/api/reminders/${encodeURIComponent(evt.reminderId)}/checkin`, {
-            slotKey: evt.slotKey,
-            done: true,
-          });
-          clearTimers();
-          popupAdvanceTimer = setTimeout(advance, 750);
-          return { ok: true, feedback: evt.type === 'med' ? '已打卡吃药' : '已标记处理' };
-        } catch (err) {
+        if (evt !== currentPopupEvent) return { ok: false };
+        popupAdvanceTimer = setTimeout(advance, evt.isTest ? 800 : 750);
+        return { ok: true, feedback };
+      } catch (err) {
+        if (evt === currentPopupEvent) {
           resolvingSelf = false;
-          return { ok: false, error: err.message };
+          scheduleAutoDismiss();
         }
+        return { ok: false, error: err.message };
       }
-
-      if (action === 'snooze') {
-        const minutes = Math.min(Math.max(Number(payload?.minutes) || 10, 1), 120);
-        if (evt.isTest) {
-          clearTimers();
-          popupAdvanceTimer = setTimeout(advance, 800);
-          return { ok: true, feedback: `测试：已模拟 ${minutes} 分钟后再提醒` };
-        }
-        resolvingSelf = true;
-        try {
-          await postLocalJson(`/api/reminders/${encodeURIComponent(evt.reminderId)}/snooze`, {
-            minutes,
-            slotKey: evt.slotKey,
-          });
-          clearTimers();
-          popupAdvanceTimer = setTimeout(advance, 750);
-          return { ok: true, feedback: `${minutes} 分钟后再提醒` };
-        } catch (err) {
-          resolvingSelf = false;
-          return { ok: false, error: err.message };
-        }
-      }
-
-      return { ok: false };
     });
   }
 
   function destroy() {
+    currentPopupEvent = null;
+    popupQueue.length = 0;
     clearTimers();
     if (popupWindow && !popupWindow.isDestroyed()) {
       popupWindow.destroy();

@@ -1,16 +1,17 @@
 const path = require('node:path');
 
-let pinyinFn = null;
-try {
-  ({ pinyin: pinyinFn } = require('pinyin-pro'));
-} catch {
-  pinyinFn = null;
-}
-
+const { startGuard: forkGuard } = require('./window-guard.cjs');
+const TOP = 8, PASS = 0x20, LAYER = 0x80000, ALPHA = 2;
+const OWNER = 'LazyToolbox.Click.Owner.1', STATE = 'LazyToolbox.Click.Snapshot.1';
+const CLAIM = 'LazyToolbox.Click.Pending.1';
+const MANUAL = 'LazyToolbox.Opacity.Alpha.1';
+const TEMP_ALPHA = Math.round(255 * 0.72);
+let pinyinFn;
 function buildPinyinKeys(text) {
   const s = String(text || '').trim();
-  if (!s || !pinyinFn) return { pinyinFull: '', pinyinInitials: '' };
+  if (!s) return { pinyinFull: '', pinyinInitials: '' };
   try {
+    pinyinFn ||= require('pinyin-pro').pinyin;
     const full = pinyinFn(s, { toneType: 'none', type: 'string', nonZh: 'consecutive' })
       .replace(/\s+/g, '')
       .toLowerCase();
@@ -42,10 +43,6 @@ const DESKTOP_CLASSES = new Set([
   'Shell_SecondaryTrayWnd',
 ]);
 
-/**
- * Enumerates visible top-level Windows apps via koffi (pure standard Win32 GUI APIs).
- * No hooks, no SendInput, no PowerShell, zero AV false-positive patterns.
- */
 function physicalArea(screen, display) {
   const area = display.workArea;
   if (screen.dipToScreenRect) return screen.dipToScreenRect(null, area);
@@ -70,18 +67,18 @@ function computePeekAction(snapshot, isStillValidAndMinimized) {
   return wins.length > 0 || snapshot.savedMainWindow ? 'restore' : 'minimize';
 }
 
-function createWindowManager({ app, screen, getMainWindow }) {
-  const layeredByUs = new Set();
-  const clickThroughMap = new Map();
-  let peekSnapshot = null;
+function createWindowManager({ app, screen, getMainWindow, win32, startGuard = forkGuard }) {
+  const clicks = new Map();
+  let guard = null, sweep, peekSnapshot = null, listing = null;
   const iconCache = new Map();
-  let api = null;
-  let loadAttempted = false;
+  let titleKeys = new Map();
+  // Native calls below are synchronous. Decode before handing the buffer to the next call.
+  const textBuffer = Buffer.alloc(2048);
+  let api = win32;
 
   function ensureWin32() {
+    if (api !== undefined) return api;
     if (process.platform !== 'win32') return null;
-    if (loadAttempted) return api;
-    loadAttempted = true;
     try {
       const koffi = require('koffi');
       const user32 = koffi.load('user32.dll');
@@ -97,38 +94,40 @@ function createWindowManager({ app, screen, getMainWindow }) {
         dwmGetWindowAttribute = null;
       }
 
-      const EnumWindowsProc = koffi.proto('bool __stdcall EnumWindowsProc(void *hwnd, intptr_t lParam)');
+      const EnumWindowsProc = koffi.proto('int __stdcall EnumWindowsProc(void *hwnd, intptr_t lParam)');
       api = {
         koffi,
         EnumWindowsProc,
-        EnumWindows: user32.func('bool __stdcall EnumWindows(EnumWindowsProc *cb, intptr_t lParam)'),
-        IsWindowVisible: user32.func('bool __stdcall IsWindowVisible(void *hwnd)'),
+        EnumWindows: user32.func('int __stdcall EnumWindows(EnumWindowsProc *cb, intptr_t lParam)'),
+        IsWindowVisible: user32.func('int __stdcall IsWindowVisible(void *hwnd)'),
         GetWindowTextLengthW: user32.func('int __stdcall GetWindowTextLengthW(void *hwnd)'),
         GetWindowTextW: user32.func('int __stdcall GetWindowTextW(void *hwnd, uint16_t *buf, int maxCount)'),
         GetWindowLongW: user32.func('int32_t __stdcall GetWindowLongW(void *hwnd, int nIndex)'),
         SetWindowLongW: user32.func('int32_t __stdcall SetWindowLongW(void *hwnd, int nIndex, int32_t dwNewLong)'),
-        GetLayeredWindowAttributes: user32.func('bool __stdcall GetLayeredWindowAttributes(void *hwnd, _Out_ uint32_t *pcrKey, _Out_ uint8_t *pbAlpha, _Out_ uint32_t *pdwFlags)'),
-        SetLayeredWindowAttributes: user32.func('bool __stdcall SetLayeredWindowAttributes(void *hwnd, uint32_t crKey, uint8_t bAlpha, uint32_t dwFlags)'),
-        SetWindowPos: user32.func('bool __stdcall SetWindowPos(void *hwnd, intptr_t hwndInsertAfter, int x, int y, int cx, int cy, uint32_t flags)'),
+        GetLayeredWindowAttributes: user32.func('int __stdcall GetLayeredWindowAttributes(void *hwnd, _Out_ uint32_t *pcrKey, _Out_ uint8_t *pbAlpha, _Out_ uint32_t *pdwFlags)'),
+        SetLayeredWindowAttributes: user32.func('int __stdcall SetLayeredWindowAttributes(void *hwnd, uint32_t crKey, uint8_t bAlpha, uint32_t dwFlags)'),
+        SetWindowPos: user32.func('int __stdcall SetWindowPos(void *hwnd, intptr_t hwndInsertAfter, int x, int y, int cx, int cy, uint32_t flags)'),
         GetWindowThreadProcessId: user32.func('uint32_t __stdcall GetWindowThreadProcessId(void *hwnd, _Out_ uint32_t *pid)'),
-        IsIconic: user32.func('bool __stdcall IsIconic(void *hwnd)'),
-        IsZoomed: user32.func('bool __stdcall IsZoomed(void *hwnd)'),
+        IsIconic: user32.func('int __stdcall IsIconic(void *hwnd)'),
+        IsHungAppWindow: user32.func('int __stdcall IsHungAppWindow(void *hwnd)'),
+        GetWindowInfo: user32.func('int __stdcall GetWindowInfo(void *hwnd, uint32_t *info)'),
+        GetPropW: user32.func('uintptr_t __stdcall GetPropW(void *hwnd, const char16_t *name)'),
+        SetPropW: user32.func('int __stdcall SetPropW(void *hwnd, const char16_t *name, uintptr_t value)'),
+        RemovePropW: user32.func('uintptr_t __stdcall RemovePropW(void *hwnd, const char16_t *name)'),
         GetWindow: user32.func('void *__stdcall GetWindow(void *hwnd, uint32_t uCmd)'),
-        ShowWindow: user32.func('bool __stdcall ShowWindow(void *hwnd, int nCmdShow)'),
-        ShowWindowAsync: user32.func('bool __stdcall ShowWindowAsync(void *hwnd, int nCmdShow)'),
-        SetForegroundWindow: user32.func('bool __stdcall SetForegroundWindow(void *hwnd)'),
-        BringWindowToTop: user32.func('bool __stdcall BringWindowToTop(void *hwnd)'),
-        IsWindow: user32.func('bool __stdcall IsWindow(void *hwnd)'),
+        ShowWindowAsync: user32.func('int __stdcall ShowWindowAsync(void *hwnd, int nCmdShow)'),
+        SetForegroundWindow: user32.func('int __stdcall SetForegroundWindow(void *hwnd)'),
+        IsWindow: user32.func('int __stdcall IsWindow(void *hwnd)'),
         GetForegroundWindow: user32.func('void *__stdcall GetForegroundWindow()'),
         GetClassNameW: user32.func('int __stdcall GetClassNameW(void *hwnd, uint16_t *buf, int maxCount)'),
-        GetWindowRect: user32.func('bool __stdcall GetWindowRect(void *hwnd, int32_t *rect)'),
+        GetWindowRect: user32.func('int __stdcall GetWindowRect(void *hwnd, int32_t *rect)'),
         MonitorFromWindow: user32.func('void *__stdcall MonitorFromWindow(void *hwnd, uint32_t flags)'),
-        GetMonitorInfoW: user32.func('bool __stdcall GetMonitorInfoW(void *hMonitor, int32_t *lpmi)'),
+        GetMonitorInfoW: user32.func('int __stdcall GetMonitorInfoW(void *hMonitor, int32_t *lpmi)'),
         DwmGetWindowAttribute: dwmGetWindowAttribute,
         SHQueryUserNotificationState: shell32.func('int32_t __stdcall SHQueryUserNotificationState(_Out_ int32_t *pquns)'),
-        OpenProcess: kernel32.func('void *__stdcall OpenProcess(uint32_t access, bool inherit, uint32_t pid)'),
-        QueryFullProcessImageNameW: kernel32.func('bool __stdcall QueryFullProcessImageNameW(void *hProc, uint32_t flags, uint16_t *buf, _Inout_ uint32_t *size)'),
-        CloseHandle: kernel32.func('bool __stdcall CloseHandle(void *handle)'),
+        OpenProcess: kernel32.func('void *__stdcall OpenProcess(uint32_t access, int inherit, uint32_t pid)'),
+        QueryFullProcessImageNameW: kernel32.func('int __stdcall QueryFullProcessImageNameW(void *hProc, uint32_t flags, uint16_t *buf, _Inout_ uint32_t *size)'),
+        CloseHandle: kernel32.func('int __stdcall CloseHandle(void *handle)'),
       };
     } catch (err) {
       console.warn('[windows] koffi unavailable, window switcher disabled:', err?.message || err);
@@ -153,9 +152,9 @@ function createWindowManager({ app, screen, getMainWindow }) {
     let handle = null;
     try {
       // PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-      handle = win32.OpenProcess(0x1000, false, pid);
+      handle = win32.OpenProcess(0x1000, 0, pid);
       if (!handle) return '';
-      const buf = Buffer.alloc(1024 * 2);
+      const buf = textBuffer;
       const sizeArr = [1024];
       const ok = win32.QueryFullProcessImageNameW(handle, 0, buf, sizeArr);
       if (!ok || !sizeArr[0]) return '';
@@ -173,25 +172,30 @@ function createWindowManager({ app, screen, getMainWindow }) {
     }
   }
 
-  async function getIconForExe(exePath) {
+  function getIconForExe(exePath, deadline) {
     if (!exePath) return '';
     if (iconCache.has(exePath)) return iconCache.get(exePath);
-    try {
-      const img = await app.getFileIcon(exePath, { size: 'normal' });
-      const dataUrl = img && !img.isEmpty() ? img.toDataURL() : '';
-      iconCache.set(exePath, dataUrl);
-      return dataUrl;
-    } catch {
-      iconCache.set(exePath, '');
-      return '';
-    }
+    const budget = deadline - Date.now();
+    if (budget <= 0) return '';
+    if (iconCache.size >= 128) iconCache.delete(iconCache.keys().next().value);
+    let timer;
+    const pending = Promise.race([
+      Promise.resolve().then(() => app.getFileIcon(exePath, { size: 'normal' })),
+      new Promise(resolve => { timer = setTimeout(resolve, budget); }),
+    ]).then(img => img && !img.isEmpty() ? img.toDataURL() : '').catch(() => '').then(url => {
+      clearTimeout(timer);
+      if (!url) iconCache.delete(exePath);
+      return url;
+    });
+    iconCache.set(exePath, pending);
+    return pending;
   }
 
   function readWindowText(win32, hwnd) {
     try {
       const len = win32.GetWindowTextLengthW(hwnd);
       if (len <= 0 || len > 512) return '';
-      const buf = Buffer.alloc((len + 2) * 2);
+      const buf = textBuffer;
       const readLen = win32.GetWindowTextW(hwnd, buf, len + 2);
       return buf.toString('utf16le', 0, Math.max(0, readLen) * 2).trim();
     } catch {
@@ -201,7 +205,7 @@ function createWindowManager({ app, screen, getMainWindow }) {
 
   function readWindowClass(win32, hwnd) {
     try {
-      const buf = Buffer.alloc(128 * 2);
+      const buf = textBuffer;
       const len = win32.GetClassNameW(hwnd, buf, 128);
       return len > 0 ? buf.toString('utf16le', 0, len * 2) : '';
     } catch {
@@ -209,35 +213,25 @@ function createWindowManager({ app, screen, getMainWindow }) {
     }
   }
 
-  function readWindowOpacity(win32, hwnd, exStyle) {
-    const WS_EX_LAYERED = 0x00080000;
-    const LWA_ALPHA = 0x00000002;
-    if ((exStyle & WS_EX_LAYERED) === 0) return 100;
-    try {
-      const key = [0];
-      const alpha = [255];
-      const flags = [0];
-      if (!win32.GetLayeredWindowAttributes(hwnd, key, alpha, flags)) return 100;
-      if ((flags[0] & LWA_ALPHA) === 0) return 100;
-      return Math.round((alpha[0] / 255) * 100);
-    } catch {
-      return 100;
-    }
+  function attributes(hwnd) {
+    const key = [0], alpha = [255], flags = [0];
+    if (!api.GetLayeredWindowAttributes(hwnd, key, alpha, flags)) return null;
+    return { key: key[0], alpha: alpha[0], flags: flags[0] };
   }
 
-  function isRectOffscreen(rect) {
-    if (!screen) return false;
+  function opacity(attrs) {
+    return attrs?.flags & ALPHA ? Math.round(attrs.alpha / 255 * 100) : 100;
+  }
+
+  function workAreas() {
+    try { return screen.getAllDisplays().map(d => physicalArea(screen, d)); }
+    catch { return []; }
+  }
+
+  function isRectOffscreen(rect, displays) {
     const [l, t, r, b] = rect;
-    if (r <= l || b <= t) return false;
-    let displays = [];
-    try {
-      displays = screen.getAllDisplays();
-    } catch {
-      return false;
-    }
-    if (!displays.length) return false;
-    for (const d of displays) {
-      const wa = physicalArea(screen, d);
+    if (r <= l || b <= t || !displays.length) return false;
+    for (const wa of displays) {
       const ix = Math.min(r, wa.x + wa.width) - Math.max(l, wa.x);
       const iy = Math.min(b, wa.y + wa.height) - Math.max(t, wa.y);
       if (ix >= 40 && iy >= 30) return false;
@@ -245,289 +239,215 @@ function createWindowManager({ app, screen, getMainWindow }) {
     return true;
   }
 
+  // Never accept a naked IPC handle. Keep the decimal HWND for Explorer separately.
+  function describe(hwnd) {
+    if (!hwnd || !api.IsWindow(hwnd)) return null;
+    const pid = [0], tid = api.GetWindowThreadProcessId(hwnd, pid);
+    const className = readWindowClass(api, hwnd);
+    if (!tid || !pid[0] || !className) return null;
+    const address = api.koffi.address(hwnd).toString();
+    return {
+      hwnd: address, pid: pid[0], className, isSelf: pid[0] === process.pid,
+      isDesktop: DESKTOP_CLASSES.has(className),
+      controlId: [address, pid[0], tid, className].join(':'),
+    };
+  }
+
+  function target(id) {
+    if (id === undefined) {
+      const fg = api.GetForegroundWindow();
+      const info = describe(fg);
+      return info && !info.isSelf && !info.isDesktop ? fg : null;
+    }
+    const address = /^(\d{1,20}):/.exec(String(id))?.[1];
+    if (!address) return null;
+    const hwnd = BigInt(address), info = describe(hwnd);
+    return info && !info.isSelf && !info.isDesktop && info.controlId === id ? hwnd : null;
+  }
+
   function getForegroundWindowInfo() {
-    const win32 = ensureWin32();
-    if (!win32) return null;
+    if (!ensureWin32()) return null;
     try {
-      const hwnd = win32.GetForegroundWindow();
-      if (!hwnd || !win32.IsWindow(hwnd)) return null;
-      const pidArr = [0];
-      win32.GetWindowThreadProcessId(hwnd, pidArr);
-      const pid = pidArr[0];
-      const className = readWindowClass(win32, hwnd);
-      const title = readWindowText(win32, hwnd);
-      const exStyle = win32.GetWindowLongW(hwnd, -20);
-      const isTopmost = (exStyle & 0x00000008) !== 0;
-      const isClickThrough = (exStyle & 0x00000020) !== 0;
-      const opacity = readWindowOpacity(win32, hwnd, exStyle);
+      const hwnd = api.GetForegroundWindow(), info = describe(hwnd);
+      if (!info) return null;
+      const style = api.GetWindowLongW(hwnd, -20);
       return {
-        hwnd: win32.koffi.address(hwnd).toString(),
-        pid,
-        className,
-        title,
-        isTopmost,
-        isClickThrough,
-        opacity,
-        isSelf: pid === process.pid,
-        isDesktop: DESKTOP_CLASSES.has(className),
+        ...info, title: readWindowText(api, hwnd), isTopmost: !!(style & TOP),
+        isClickThrough: !!(style & PASS), opacity: opacity(style & LAYER && attributes(hwnd)),
       };
-    } catch {
-      return null;
-    }
+    } catch { return null; }
   }
 
-  function resolveTargetHwnd(win32, hwndStr) {
-    if (hwndStr) {
-      const addr = BigInt(String(hwndStr));
-      const hwnd = win32.koffi.as(addr, 'void *');
-      if (!win32.IsWindow(hwnd)) return null;
-      const pidArr = [0];
-      win32.GetWindowThreadProcessId(hwnd, pidArr);
-      const className = readWindowClass(win32, hwnd);
-      if (pidArr[0] === process.pid || DESKTOP_CLASSES.has(className)) return null;
-      return hwnd;
-    }
-    const fg = win32.GetForegroundWindow();
-    if (!fg || !win32.IsWindow(fg)) return null;
-    const pidArr = [0];
-    win32.GetWindowThreadProcessId(fg, pidArr);
-    const className = readWindowClass(win32, fg);
-    if (pidArr[0] === process.pid || DESKTOP_CLASSES.has(className)) return null;
-    return fg;
+  // A legitimate zero EXSTYLE is indistinguishable from a failed GetWindowLong.
+  function styleOf(hwnd) {
+    const info = new Uint32Array(15);
+    info[0] = info.byteLength;
+    if (!api.GetWindowInfo(hwnd, info)) throw Error('窗口无效');
+    return info[10];
   }
 
-  function toggleTopmost(hwndStr) {
-    const win32 = ensureWin32();
-    if (!win32) return { ok: false, error: '当前系统不支持' };
+  function changeStyle(hwnd, bit, set) {
+    const old = styleOf(hwnd);
+    if (!!(old & bit) === set) return true;
+    api.SetWindowLongW(hwnd, -20, set ? old | bit : old & ~bit);
+    return !!(styleOf(hwnd) & bit) === set;
+  }
+
+  function setTop(hwnd, top) {
+    return api.SetWindowPos(hwnd, top ? -1 : -2, 0, 0, 0, 0, 0x13) && !!(styleOf(hwnd) & TOP) === top;
+  }
+
+  function toggleTopmost(id) {
+    if (!ensureWin32()) return { ok: false, error: '当前系统不支持' };
     try {
-      const hwnd = resolveTargetHwnd(win32, hwndStr);
+      const hwnd = target(id);
       if (!hwnd) return { ok: false, error: '请先切到要置顶的窗口' };
-      const exStyle = win32.GetWindowLongW(hwnd, -20);
-      const wasTop = (exStyle & 0x00000008) !== 0;
-      const HWND_TOPMOST = -1;
-      const HWND_NOTOPMOST = -2;
-      const flags = 0x0001 | 0x0002 | 0x0010; // SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
-      win32.SetWindowPos(hwnd, wasTop ? HWND_NOTOPMOST : HWND_TOPMOST, 0, 0, 0, 0, flags);
-      const title = readWindowText(win32, hwnd);
-      return {
-        ok: true,
-        topmost: !wasTop,
-        title,
-        hwnd: win32.koffi.address(hwnd).toString(),
-      };
-    } catch (err) {
-      return { ok: false, error: err?.message || '置顶切换失败' };
-    }
+      const topmost = !(styleOf(hwnd) & TOP);
+      if (api.IsHungAppWindow(hwnd) || !setTop(hwnd, topmost)) return { ok: false, error: '置顶切换失败' };
+      return { ok: true, topmost, title: readWindowText(api, hwnd), hwnd: api.koffi.address(hwnd).toString() };
+    } catch (err) { return { ok: false, error: err?.message || '置顶切换失败' }; }
   }
 
-  function setWindowOpacity(hwndStr, percent) {
-    const win32 = ensureWin32();
-    if (!win32) return { ok: false, error: '当前系统不支持' };
+  function setWindowOpacity(id, percent) {
+    if (!ensureWin32()) return { ok: false, error: '当前系统不支持' };
     try {
-      const hwnd = resolveTargetHwnd(win32, hwndStr);
-      if (!hwnd) return { ok: false, error: '请先切到要调整的窗口' };
+      const hwnd = target(id);
+      if (!hwnd || api.IsHungAppWindow(hwnd)) return { ok: false, error: '请先切到要调整的窗口' };
       const clamped = Math.min(100, Math.max(30, Math.round(Number(percent) || 100)));
-      const GWL_EXSTYLE = -20;
-      const WS_EX_LAYERED = 0x00080000;
-      const LWA_ALPHA = 0x00000002;
-      const exStyle = win32.GetWindowLongW(hwnd, GWL_EXSTYLE);
-
-      const pid = [0];
-      win32.GetWindowThreadProcessId(hwnd, pid);
-      const id = pid[0] + ':' + win32.koffi.address(hwnd);
-      const key = [0], flags = [0], alpha = [255];
-      const layered = (exStyle & WS_EX_LAYERED) !== 0;
-      if (layered && !win32.GetLayeredWindowAttributes(hwnd, key, alpha, flags)) {
-        return { ok: false, error: '窗口由应用自行合成，已保留原样' };
-      }
-      if (!layered && clamped < 100) {
-        win32.SetWindowLongW(hwnd, GWL_EXSTYLE, exStyle | WS_EX_LAYERED);
-        if (!(win32.GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_LAYERED)) return { ok: false };
-        layeredByUs.add(id);
-      }
-      if (layered || clamped < 100) {
-        const ok = win32.SetLayeredWindowAttributes(hwnd, key[0], Math.round(clamped * 255 / 100), flags[0] | LWA_ALPHA);
-        if ((clamped === 100 || !ok) && layeredByUs.delete(id)) {
-          win32.SetWindowLongW(hwnd, GWL_EXSTYLE, exStyle & ~WS_EX_LAYERED);
+      const layered = !!(styleOf(hwnd) & LAYER);
+      const before = layered ? attributes(hwnd) : { flags: 0, key: 0 };
+      if (!before) return { ok: false, error: '窗口由应用自行合成，已保留原样' };
+      const alpha = Math.round(clamped * 255 / 100);
+      const stamp = api.GetPropW(hwnd, MANUAL);
+      const owned = !layered || (stamp && before.flags === ALPHA && stamp === before.alpha)
+        || (clicks.has(id) && (api.GetPropW(hwnd, STATE) & WAS_PLAIN));
+      if (owned && clamped === 100 && !clicks.has(id)) {
+        if (layered && !changeStyle(hwnd, LAYER, false)) return { ok: false };
+        api.RemovePropW(hwnd, MANUAL);
+      } else {
+        if (owned && !api.SetPropW(hwnd, MANUAL, alpha)) return { ok: false };
+        let applied = false;
+        try {
+          if (!layered && !changeStyle(hwnd, LAYER, true)) return { ok: false };
+          applied = api.SetLayeredWindowAttributes(hwnd, before.key, alpha, before.flags | ALPHA);
+          if (!applied) return { ok: false, error: '窗口不支持调整透明度' };
+        } finally {
+          if (!applied && owned && api.GetPropW(hwnd, MANUAL) === alpha) {
+            if (!layered) changeStyle(hwnd, LAYER, false);
+            if (stamp) api.SetPropW(hwnd, MANUAL, stamp);
+            else api.RemovePropW(hwnd, MANUAL);
+          }
         }
-        if (!ok) return { ok: false, error: '窗口不支持调整透明度' };
       }
-      return { ok: true, opacity: clamped, title: readWindowText(win32, hwnd) };
-    } catch (err) {
-      return { ok: false, error: err?.message || '透明度调整失败' };
-    }
+      return { ok: true, opacity: clamped, title: readWindowText(api, hwnd) };
+    } catch (err) { return { ok: false, error: err?.message || '透明度调整失败' }; }
   }
 
-  function rescueWindow(hwndStr) {
-    const win32 = ensureWin32();
-    if (!win32 || !hwndStr) return { ok: false, error: '窗口无效' };
+  function rescueWindow(id) {
+    if (!ensureWin32() || !id) return { ok: false, error: '窗口无效' };
     try {
-      const addr = BigInt(String(hwndStr));
-      const hwnd = win32.koffi.as(addr, 'void *');
-      if (!win32.IsWindow(hwnd)) return { ok: false, error: '窗口已关闭' };
-      const preStyle = win32.GetWindowLongW(hwnd, -20);
-      if ((preStyle & 0x00000020) !== 0 || clickThroughMap.has(String(hwndStr))) {
-        disableClickThrough(hwndStr);
-      }
-      if (win32.IsIconic(hwnd)) {
-        win32.ShowWindow(hwnd, 9); // SW_RESTORE
-      }
-      const exStyle = win32.GetWindowLongW(hwnd, -20);
-      const opacity = readWindowOpacity(win32, hwnd, exStyle);
-      if (opacity < 80) {
-        setWindowOpacity(hwndStr, 100);
-      }
+      const hwnd = target(id);
+      if (!hwnd || api.IsHungAppWindow(hwnd)) return { ok: false, error: '窗口已关闭' };
+      if (clicks.has(id) && !disableClickThrough(id).ok) return { ok: false };
+      if (api.IsIconic(hwnd) && !api.ShowWindowAsync(hwnd, 9)) return { ok: false };
+      if ((styleOf(hwnd) & LAYER) && opacity(attributes(hwnd)) < 80 && !setWindowOpacity(id, 100).ok) return { ok: false };
       const wa = screen ? physicalArea(screen, screen.getPrimaryDisplay()) : { x: 0, y: 0, width: 1280, height: 720 };
       const rect = new Int32Array(4);
-      win32.GetWindowRect(hwnd, rect);
-      const rawW = rect[2] - rect[0];
-      const rawH = rect[3] - rect[1];
+      if (!api.GetWindowRect(hwnd, rect)) return { ok: false };
+      const rawW = rect[2] - rect[0], rawH = rect[3] - rect[1];
       const w = Math.min(Math.round(wa.width * 0.88), Math.max(420, rawW > 0 ? rawW : 900));
       const h = Math.min(Math.round(wa.height * 0.88), Math.max(320, rawH > 0 ? rawH : 620));
-      const x = Math.round(wa.x + (wa.width - w) / 2);
-      const y = Math.round(wa.y + (wa.height - h) / 2);
-      win32.SetWindowPos(hwnd, 0, x, y, w, h, 0x0040 | 0x0004); // SWP_SHOWWINDOW | SWP_NOZORDER
-      win32.BringWindowToTop(hwnd);
-      win32.SetForegroundWindow(hwnd);
-      return { ok: true, title: readWindowText(win32, hwnd) };
-    } catch (err) {
-      return { ok: false, error: err?.message || '拉回窗口失败' };
-    }
+      const x = Math.round(wa.x + (wa.width - w) / 2), y = Math.round(wa.y + (wa.height - h) / 2);
+      if (target(id) !== hwnd || !api.SetWindowPos(hwnd, 0, x, y, w, h, 0x4044)) return { ok: false };
+      api.SetForegroundWindow(hwnd);
+      return { ok: true, title: readWindowText(api, hwnd) };
+    } catch (err) { return { ok: false, error: err?.message || '拉回窗口失败' }; }
+  }
+
+  function enumerate(visit) {
+    let complete = true;
+    const cb = api.koffi.register(hwnd => {
+      try { return visit(hwnd) !== false ? 1 : 0; }
+      catch { complete = false; return 1; }
+    }, api.koffi.pointer(api.EnumWindowsProc));
+    try { return !!api.EnumWindows(cb, 0) && complete; }
+    catch { return false; }
+    finally { api.koffi.unregister(cb); }
+  }
+
+  function candidates(limit = Infinity, includeMinimized = false) {
+    const list = [], displays = workAreas();
+    enumerate(hwnd => {
+      if (!api.IsWindowVisible(hwnd)) return;
+      const minimized = !!api.IsIconic(hwnd);
+      if (minimized && !includeMinimized) return;
+      const style = api.GetWindowLongW(hwnd, -20);
+      if (style & 0x80) return; // WS_EX_TOOLWINDOW
+      const title = readWindowText(api, hwnd);
+      if (!title || SKIP_TITLES.has(title)) return;
+      const info = describe(hwnd);
+      if (!info || info.isSelf || info.isDesktop) return;
+      const rect = new Int32Array(4);
+      const hasRect = !minimized && !!api.GetWindowRect(hwnd, rect);
+      list.push({ hwnd, id: info.controlId, pid: info.pid, title, minimized, style,
+        rect: hasRect ? rect : null, offscreen: hasRect && isRectOffscreen(rect, displays) });
+      return list.length < limit;
+    });
+    return list;
   }
 
   function rescueAllOffscreenWindows() {
-    const win32 = ensureWin32();
-    if (!win32) return { ok: false, count: 0, rescuedTitles: [] };
-    const targets = [];
-    const cb = win32.koffi.register((hwnd, _lp) => {
-      try {
-        if (!win32.IsWindowVisible(hwnd) || win32.IsIconic(hwnd)) return true;
-        const pidArr = [0];
-        win32.GetWindowThreadProcessId(hwnd, pidArr);
-        if (!pidArr[0] || pidArr[0] === process.pid) return true;
-        const exStyle = win32.GetWindowLongW(hwnd, -20);
-        if ((exStyle & 0x00000080) !== 0) return true; // tool window
-        const cls = readWindowClass(win32, hwnd);
-        if (DESKTOP_CLASSES.has(cls)) return true;
-        const title = readWindowText(win32, hwnd);
-        if (!title || SKIP_TITLES.has(title)) return true;
-
-        const rect = new Int32Array(4);
-        if (!win32.GetWindowRect(hwnd, rect)) return true;
-        const opacity = readWindowOpacity(win32, hwnd, exStyle);
-        if (isRectOffscreen(rect) || opacity < 60) {
-          targets.push({ hwnd: win32.koffi.address(hwnd).toString(), title });
-        }
-      } catch {
-        // skip
-      }
-      return true;
-    }, win32.koffi.pointer(win32.EnumWindowsProc));
-
-    try {
-      win32.EnumWindows(cb, 0);
-    } finally {
-      win32.koffi.unregister(cb);
-    }
-
+    if (!ensureWin32()) return { ok: false, count: 0, rescuedTitles: [] };
     const rescuedTitles = [];
-    for (const t of targets) {
-      const res = rescueWindow(t.hwnd);
-      if (res.ok) rescuedTitles.push(t.title);
+    for (const w of candidates()) {
+      if (!w.rect || isWindowCloaked(api, w.hwnd) || !target(w.id)) continue;
+      if (w.offscreen || ((w.style & LAYER) && opacity(attributes(w.hwnd)) < 60)) {
+        if (rescueWindow(w.id).ok) rescuedTitles.push(w.title);
+      }
     }
     return { ok: true, count: rescuedTitles.length, rescuedTitles };
   }
 
-  async function listOpenWindows() {
-    const win32 = ensureWin32();
-    if (!win32) return [];
+  function listOpenWindows() {
+    if (!ensureWin32()) return Promise.resolve([]);
+    listing ||= collectWindows().finally(() => { listing = null; });
+    return listing;
+  }
 
-    const GWL_EXSTYLE = -20;
-    const WS_EX_TOOLWINDOW = 0x00000080;
-    const selfPid = process.pid;
-    const raw = [];
-
-    const cb = win32.koffi.register((hwnd, _lParam) => {
-      try {
-        if (!win32.IsWindowVisible(hwnd)) return true;
-        const len = win32.GetWindowTextLengthW(hwnd);
-        if (len <= 0 || len > 512) return true;
-        const exStyle = win32.GetWindowLongW(hwnd, GWL_EXSTYLE);
-        if ((exStyle & WS_EX_TOOLWINDOW) !== 0) return true;
-
-        const pidArr = [0];
-        win32.GetWindowThreadProcessId(hwnd, pidArr);
-        const pid = pidArr[0];
-        if (!pid || pid === selfPid) return true;
-
-        const titleBuf = Buffer.alloc((len + 2) * 2);
-        const readLen = win32.GetWindowTextW(hwnd, titleBuf, len + 2);
-        const title = titleBuf.toString('utf16le', 0, readLen * 2).trim();
-        if (!title || SKIP_TITLES.has(title)) return true;
-
-        const minimized = Boolean(win32.IsIconic(hwnd));
-        const rect = new Int32Array(4);
-        const hasRect = !minimized && Boolean(win32.GetWindowRect(hwnd, rect));
-        const offscreen = hasRect ? isRectOffscreen(rect) : false;
-        const hwndVal = win32.koffi.address(hwnd);
-        raw.push({
-          hwnd: hwndVal.toString(),
-          pid,
-          title,
-          minimized,
-          isTopmost: (exStyle & 0x00000008) !== 0,
-          offscreen,
-        });
-      } catch {
-        // skip problematic window
+  async function collectWindows() {
+    const paths = new Map(), nextKeys = new Map(), result = [];
+    const items = candidates(40, true), deadline = Date.now() + 750;
+    let cursor = 0;
+    async function collect() {
+      while (cursor < items.length) {
+        const index = cursor++;
+        const { id, pid, title, minimized, style, offscreen } = items[index];
+        if (!paths.has(pid)) paths.set(pid, queryExePath(api, pid));
+        const exePath = paths.get(pid);
+        const exeName = exePath ? path.basename(exePath, path.extname(exePath)) : '';
+        const icon = await getIconForExe(exePath, deadline);
+        const text = title + ' ' + exeName;
+        const keys = titleKeys.get(text) || buildPinyinKeys(text);
+        nextKeys.set(text, keys);
+        result[index] = {
+          hwnd: id, title, minimized, offscreen, icon, exeName, isTopmost: !!(style & TOP),
+          ...keys,
+        };
       }
-      return true;
-    }, win32.koffi.pointer(win32.EnumWindowsProc));
-
-    try {
-      win32.EnumWindows(cb, 0);
-    } finally {
-      win32.koffi.unregister(cb);
     }
-
-    const result = [];
-    for (const item of raw.slice(0, 40)) {
-      const exePath = queryExePath(win32, item.pid);
-      const exeName = exePath ? path.basename(exePath, path.extname(exePath)) : '';
-      const icon = exePath ? await getIconForExe(exePath) : '';
-      const py = buildPinyinKeys(`${item.title} ${exeName}`);
-      result.push({
-        hwnd: item.hwnd,
-        title: item.title,
-        exeName,
-        minimized: item.minimized,
-        isTopmost: item.isTopmost,
-        offscreen: item.offscreen,
-        icon,
-        pinyinFull: py.pinyinFull,
-        pinyinInitials: py.pinyinInitials,
-      });
-    }
+    await Promise.all(Array.from({ length: Math.min(16, items.length) }, collect));
+    titleKeys = nextKeys; // At most the last 40 rows.
     return result;
   }
 
-  function focusWindow(hwndStr) {
-    const win32 = ensureWin32();
-    if (!win32 || !hwndStr) return { ok: false };
+  function focusWindow(id) {
+    if (!ensureWin32() || !id) return { ok: false };
     try {
-      const addr = BigInt(String(hwndStr));
-      const hwnd = win32.koffi.as(addr, 'void *');
-      if (!win32.IsWindow(hwnd)) return { ok: false, error: '窗口已关闭' };
-      const SW_RESTORE = 9;
-      if (win32.IsIconic(hwnd)) {
-        win32.ShowWindow(hwnd, SW_RESTORE);
-      }
-      win32.BringWindowToTop(hwnd);
-      win32.SetForegroundWindow(hwnd);
-      return { ok: true };
-    } catch (err) {
-      return { ok: false, error: err?.message || '切换失败' };
-    }
+      const hwnd = target(id);
+      if (!hwnd) return { ok: false, error: '窗口已关闭' };
+      if (api.IsIconic(hwnd) && !api.ShowWindowAsync(hwnd, 9)) return { ok: false };
+      return { ok: !!api.SetForegroundWindow(hwnd) };
+    } catch (err) { return { ok: false, error: err?.message || '切换失败' }; }
   }
 
   function isFullscreenAppActive() {
@@ -549,12 +469,7 @@ function createWindowManager({ app, screen, getMainWindow }) {
       win32.GetWindowThreadProcessId(fg, pidArr);
       if (!pidArr[0] || pidArr[0] === process.pid) return false;
 
-      const clsBuf = Buffer.alloc(128 * 2);
-      const clsLen = win32.GetClassNameW(fg, clsBuf, 128);
-      if (clsLen > 0) {
-        const clsName = clsBuf.toString('utf16le', 0, clsLen * 2);
-        if (DESKTOP_CLASSES.has(clsName)) return false;
-      }
+      if (DESKTOP_CLASSES.has(readWindowClass(win32, fg))) return false;
 
       const rect = new Int32Array(4);
       if (!win32.GetWindowRect(fg, rect)) return false;
@@ -573,325 +488,236 @@ function createWindowManager({ app, screen, getMainWindow }) {
       const mt = mi[2];
       const mr = mi[3];
       const mb = mi[4];
-      return r - l >= mr - ml && b - t >= mb - mt && l <= ml + 1 && t <= mt + 1;
+      return mr > ml && mb > mt && l <= ml + 1 && t <= mt + 1 && r >= mr - 1 && b >= mb - 1;
     } catch {
       return false;
     }
   }
 
-  function getClickThroughWindows() {
-    const win32 = ensureWin32();
-    const list = [];
-    for (const [key, entry] of clickThroughMap.entries()) {
-      if (!win32) {
-        clickThroughMap.delete(key);
-        continue;
-      }
-      try {
-        const hwnd = win32.koffi.as(BigInt(entry.hwndStr), 'void *');
-        if (!win32.IsWindow(hwnd)) {
-          clickThroughMap.delete(key);
-          continue;
+  // Properties belong to the window object, not a reusable HWND. Keep the entire
+  // rollback record there so even killing both processes is recoverable on restart.
+  const MAGIC = 0x4c420000, WAS_PLAIN = 1 << 10, WAS_TOP = 1 << 11, DIM = 1 << 12;
+  function marked(hwnd, owner) {
+    return api.GetPropW(hwnd, OWNER) === owner && (api.GetPropW(hwnd, STATE) & 0xffff0000) === MAGIC;
+  }
+
+  function restore(id, owner) {
+    const hwnd = target(id);
+    if (!hwnd) return !marked(BigInt(id.split(':')[0]), owner);
+    if (!marked(hwnd, owner)) return true;
+    if (api.IsHungAppWindow(hwnd)) return false;
+    const state = api.GetPropW(hwnd, STATE);
+    if (!changeStyle(hwnd, PASS, false)) return false;
+    if (!marked(hwnd, owner)) return true;
+    // Retry a failed frame refresh without leaving a transparent window behind.
+    const refreshed = api.SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x37);
+    if (!marked(hwnd, owner)) return true;
+    if (styleOf(hwnd) & LAYER) {
+      const now = attributes(hwnd);
+      if (state & WAS_PLAIN) {
+        // Keep a later manual opacity adjustment or an application's new color key.
+        if (!now || (now.flags === ALPHA && (now.alpha === TEMP_ALPHA || now.alpha === 255))) {
+          if (!changeStyle(hwnd, LAYER, false)) return false;
+          api.RemovePropW(hwnd, MANUAL);
         }
-        list.push({ hwnd: entry.hwndStr, title: entry.title || '穿透窗口' });
-      } catch {
-        clickThroughMap.delete(key);
+      } else if (state & DIM) {
+        if (!now) return false;
+        if (now.alpha === TEMP_ALPHA && now.flags === ((state & 3) | ALPHA)
+          && !api.SetLayeredWindowAttributes(hwnd, now.key, (state >> 2) & 255, state & 3)) return false;
       }
+    }
+    if (!marked(hwnd, owner)) return true;
+    if (!(state & WAS_TOP) && (styleOf(hwnd) & TOP) && !setTop(hwnd, false)) return false;
+    if (!marked(hwnd, owner)) return true;
+    if (!refreshed || (styleOf(hwnd) & PASS)) return false;
+    api.RemovePropW(hwnd, STATE);
+    api.RemovePropW(hwnd, OWNER);
+    return true;
+  }
+
+  function recoverClickThrough(owner) {
+    if (!ensureWin32()) return { ok: false, count: 0 };
+    let count = 0, failures = 0;
+    const orphaned = [];
+    const complete = enumerate(hwnd => {
+      const pid = api.GetPropW(hwnd, OWNER);
+      if (!pid || (owner && pid !== owner) || !marked(hwnd, pid)) return;
+      if (!owner) {
+        try { process.kill(pid, 0); return; }
+        catch (err) { if (err.code !== 'ESRCH') return; }
+      }
+      const info = describe(hwnd);
+      if (!info) {
+        if (api.IsWindow(hwnd)) failures++;
+      } else if (!info.isSelf && !info.isDesktop) orphaned.push({ id: info.controlId, pid });
+    });
+    for (const entry of orphaned) {
+      try { if (restore(entry.id, entry.pid)) { count++; continue; } }
+      catch { /* retry on disconnect or next start */ }
+      failures++;
+    }
+    return { ok: complete && !failures, count };
+  }
+
+  function release(id) {
+    const entry = clicks.get(id);
+    if (entry.pending && api.GetPropW(entry.hwnd, CLAIM) === process.pid) api.RemovePropW(entry.hwnd, CLAIM);
+    clicks.delete(id);
+    if (clicks.size) return;
+    clearInterval(sweep);
+    sweep = null;
+    guard?.then(child => child.stop(), () => {});
+    guard = null;
+  }
+
+  function getClickThroughWindows() {
+    const list = [];
+    for (const [id, entry] of clicks) {
+      if (entry.pending) continue;
+      if (!api.IsWindow(entry.hwnd) || !marked(entry.hwnd, process.pid)) release(id);
+      else list.push({ hwnd: id, title: entry.title || '穿透窗口' });
     }
     return list;
   }
 
-  function disableClickThrough(hwndStr) {
-    const win32 = ensureWin32();
-    if (!win32 || !hwndStr) return { ok: false, error: '当前系统不支持' };
-    const key = String(hwndStr);
-    const saved = clickThroughMap.get(key);
-    clickThroughMap.delete(key);
+  function disableClickThrough(id) {
+    const entry = clicks.get(id);
+    if (!entry) return { ok: false, error: '恢复穿透失败' };
     try {
-      const addr = BigInt(key);
-      const hwnd = win32.koffi.as(addr, 'void *');
-      if (!win32.IsWindow(hwnd)) return { ok: true, clickThrough: false, closed: true };
-      const GWL_EXSTYLE = -20;
-      const WS_EX_TRANSPARENT = 0x00000020;
-      const SWP_FLAGS = 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020; // NOSIZE|NOMOVE|NOZORDER|NOACTIVATE|FRAMECHANGED
-      const exStyle = win32.GetWindowLongW(hwnd, GWL_EXSTYLE);
-      if ((exStyle & WS_EX_TRANSPARENT) !== 0) {
-        win32.SetWindowLongW(hwnd, GWL_EXSTYLE, exStyle & ~WS_EX_TRANSPARENT);
-        win32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, SWP_FLAGS);
-      }
-      if (saved) {
-        if (saved.adjustedOpacity) {
-          setWindowOpacity(key, saved.prevOpacity ?? 100);
-        }
-        if (saved.autoTopmost) {
-          const curStyle = win32.GetWindowLongW(hwnd, GWL_EXSTYLE);
-          if ((curStyle & 0x00000008) !== 0) {
-            win32.SetWindowPos(hwnd, -2 /* HWND_NOTOPMOST */, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
-          }
-        }
-      }
-      return { ok: true, clickThrough: false, title: readWindowText(win32, hwnd) || saved?.title || '' };
-    } catch (err) {
-      return { ok: false, error: err?.message || '恢复穿透失败' };
-    }
-  }
-
-  function setClickThrough(hwndStr, enabled) {
-    const win32 = ensureWin32();
-    if (!win32) return { ok: false, error: '当前系统不支持' };
-    if (!enabled) {
-      return disableClickThrough(hwndStr);
-    }
-    try {
-      const hwnd = resolveTargetHwnd(win32, hwndStr);
-      if (!hwnd) return { ok: false, error: '请先切到要穿透的窗口' };
-      const key = win32.koffi.address(hwnd).toString();
-      const GWL_EXSTYLE = -20;
-      const WS_EX_LAYERED = 0x00080000;
-      const WS_EX_TRANSPARENT = 0x00000020;
-      const SWP_FLAGS = 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020;
-
-      const title = readWindowText(win32, hwnd) || '当前窗口';
-      const initialStyle = win32.GetWindowLongW(hwnd, GWL_EXSTYLE);
-      const prevOpacity = readWindowOpacity(win32, hwnd, initialStyle);
-      const wasTopmost = (initialStyle & 0x00000008) !== 0;
-
-      let adjustedOpacity = false;
-      if (prevOpacity >= 95) {
-        const opRes = setWindowOpacity(key, 72);
-        adjustedOpacity = Boolean(opRes?.ok);
-      }
-
-      let autoTopmost = false;
-      if (!wasTopmost) {
-        const topRes = toggleTopmost(key);
-        autoTopmost = Boolean(topRes?.ok && topRes?.topmost);
-      }
-
-      let latestStyle = win32.GetWindowLongW(hwnd, GWL_EXSTYLE);
-      if ((latestStyle & WS_EX_LAYERED) === 0) {
-        const prevStyle = latestStyle;
-        win32.SetWindowLongW(hwnd, GWL_EXSTYLE, prevStyle | WS_EX_LAYERED);
-        const applied = win32.SetLayeredWindowAttributes(hwnd, 0, 255, 0x00000002 /* LWA_ALPHA */);
-        if (!applied) {
-          win32.SetWindowLongW(hwnd, GWL_EXSTYLE, prevStyle);
-          if (autoTopmost) {
-            win32.SetWindowPos(hwnd, -2 /* HWND_NOTOPMOST */, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
-          }
-          return { ok: false, error: '该窗口不支持鼠标穿透' };
-        }
-        latestStyle = win32.GetWindowLongW(hwnd, GWL_EXSTYLE);
-      }
-      win32.SetWindowLongW(hwnd, GWL_EXSTYLE, latestStyle | WS_EX_LAYERED | WS_EX_TRANSPARENT);
-      win32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, SWP_FLAGS);
-
-      clickThroughMap.set(key, {
-        hwndStr: key,
-        title,
-        prevOpacity,
-        adjustedOpacity,
-        autoTopmost,
-      });
-
-      return { ok: true, clickThrough: true, hwnd: key, title };
-    } catch (err) {
-      return { ok: false, error: err?.message || '开启鼠标穿透失败' };
-    }
-  }
-
-  function toggleClickThrough(hwndStr) {
-    const win32 = ensureWin32();
-    if (!win32) return { ok: false, error: '当前系统不支持' };
-    const key = hwndStr ? String(hwndStr) : '';
-    if (key && clickThroughMap.has(key)) {
-      return disableClickThrough(key);
-    }
-    const target = resolveTargetHwnd(win32, hwndStr);
-    if (target) {
-      const targetKey = win32.koffi.address(target).toString();
-      const exStyle = win32.GetWindowLongW(target, -20);
-      if ((exStyle & 0x00000020) !== 0 || clickThroughMap.has(targetKey)) {
-        return disableClickThrough(targetKey);
-      }
-      return setClickThrough(targetKey, true);
-    }
-    return { ok: false, error: '请先切到要穿透的窗口' };
+      if (!entry.pending && !restore(id, process.pid)) return { ok: false, error: '恢复穿透失败' };
+      release(id);
+      return { ok: true, clickThrough: false, title: entry.title };
+    } catch (err) { return { ok: false, error: err?.message || '恢复穿透失败' }; }
   }
 
   function restoreAllClickThrough() {
-    const keys = Array.from(clickThroughMap.keys());
     let count = 0;
-    for (const k of keys) {
-      const res = disableClickThrough(k);
-      if (res?.ok) count += 1;
-    }
-    return { ok: true, count };
+    for (const id of clicks.keys()) if (disableClickThrough(id).ok) count++;
+    return { ok: !clicks.size, count };
   }
 
-  function isPeekEntryMinimized(win32, entry) {
-    if (!entry) return false;
-    if (entry.isMainWindow) {
-      const mw = getMainWindow?.();
-      return Boolean(mw && !mw.isDestroyed() && mw.isMinimized());
-    }
-    if (!win32 || !entry.hwndStr) return false;
-    try {
-      const hwnd = win32.koffi.as(BigInt(entry.hwndStr), 'void *');
-      return Boolean(win32.IsWindow(hwnd) && win32.IsIconic(hwnd));
-    } catch {
+  function applyClick(hwnd) {
+    const style = styleOf(hwnd);
+    if ((style & PASS) || api.GetPropW(hwnd, OWNER) || api.IsHungAppWindow(hwnd)) return false;
+    const before = style & LAYER ? attributes(hwnd) : { key: 0, alpha: 255, flags: 0 };
+    const dim = before && opacity(before) >= 95;
+    const state = MAGIC | (style & TOP ? WAS_TOP : 0) | (style & LAYER ? 0 : WAS_PLAIN)
+      | (dim ? DIM : 0) | (before?.flags || 0) | ((before?.alpha || 0) << 2);
+    if (!api.SetPropW(hwnd, STATE, state)) return false;
+    if (!api.SetPropW(hwnd, OWNER, process.pid)) {
+      api.RemovePropW(hwnd, STATE);
       return false;
     }
+    if (!marked(hwnd, process.pid) || !changeStyle(hwnd, LAYER, true)) return false;
+    if (!marked(hwnd, process.pid)) return false;
+    if (dim && !api.SetLayeredWindowAttributes(hwnd, before.key, TEMP_ALPHA, before.flags | ALPHA)) return false;
+    if (!marked(hwnd, process.pid) || (!(style & TOP) && !setTop(hwnd, true))) return false;
+    return marked(hwnd, process.pid) && changeStyle(hwnd, PASS, true)
+      && marked(hwnd, process.pid) && api.SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x37)
+      && marked(hwnd, process.pid) && !!(styleOf(hwnd) & PASS);
+  }
+
+  async function setClickThrough(id, enabled) {
+    if (!ensureWin32()) return { ok: false, error: '当前系统不支持' };
+    if (!enabled) return disableClickThrough(id);
+    let entry;
+    try {
+      const hwnd = target(id);
+      if (!hwnd) return { ok: false, error: '请先切到要穿透的窗口' };
+      id ??= describe(hwnd).controlId;
+      const existing = clicks.get(id);
+      if (existing) return { ok: !existing.pending && marked(hwnd, process.pid), clickThrough: true, hwnd: id };
+      if ((styleOf(hwnd) & PASS) || api.IsHungAppWindow(hwnd) || !api.SetPropW(hwnd, CLAIM, process.pid)) {
+        return { ok: false, error: '该窗口不支持鼠标穿透' };
+      }
+      entry = { hwnd, title: readWindowText(api, hwnd) || '当前窗口', pending: true };
+      clicks.set(id, entry);
+      guard ||= startGuard(() => { guard = null; restoreAllClickThrough(); });
+      await guard;
+      if (clicks.get(id) !== entry) return { ok: false };
+      if (target(id) === hwnd && api.RemovePropW(hwnd, CLAIM) === process.pid) {
+        entry.pending = false;
+        if (applyClick(hwnd)) {
+          // The target can exit without any subsequent tray or dock interaction.
+          sweep ||= setInterval(getClickThroughWindows, 60_000);
+          sweep.unref?.();
+          return { ok: true, clickThrough: true, hwnd: id, title: entry.title };
+        }
+      }
+    } catch { /* Guard startup failure or a vanished target. Roll back any partial writes. */ }
+    if (entry && clicks.get(id) === entry) disableClickThrough(id);
+    return { ok: false, error: '该窗口不支持鼠标穿透' };
+  }
+
+  function toggleClickThrough(id) {
+    if (!ensureWin32()) return { ok: false, error: '当前系统不支持' };
+    id ??= getForegroundWindowInfo()?.controlId;
+    return clicks.has(id) ? disableClickThrough(id) : setClickThrough(id, true);
   }
 
   function getDesktopPeekState() {
-    const win32 = ensureWin32();
     if (!peekSnapshot) return { active: false, count: 0 };
-    let count = 0;
-    const kept = [];
-    for (const w of peekSnapshot.windows) {
-      if (isPeekEntryMinimized(win32, w)) {
-        kept.push(w);
-        count += 1;
+    const snap = peekSnapshot;
+    const mw = getMainWindow?.();
+    snap.savedMainWindow = snap.savedMainWindow && mw === snap.main && !mw.isDestroyed() && mw.isMinimized();
+    snap.windows = snap.windows.filter(entry => {
+      const hwnd = target(entry.id);
+      if (!hwnd) return false;
+      if (api.IsIconic(hwnd)) {
+        entry.pending = false;
+        return true;
       }
-    }
-    const mainActive = peekSnapshot.savedMainWindow && isPeekEntryMinimized(win32, { isMainWindow: true });
-    if (mainActive) count += 1;
-    if (count === 0) {
-      peekSnapshot = null;
-      return { active: false, count: 0 };
-    }
-    peekSnapshot.windows = kept;
-    peekSnapshot.savedMainWindow = mainActive;
-    return { active: true, count };
+      // ShowWindowAsync posts to another thread. The tray can refresh immediately.
+      return entry.pending && Date.now() - snap.savedAt < 1500;
+    });
+    const count = snap.windows.length + Number(snap.savedMainWindow);
+    if (!count) peekSnapshot = null;
+    return { active: count > 0, count };
   }
 
   function toggleDesktopPeek() {
-    const win32 = ensureWin32();
-    if (!win32) return { ok: false, error: '当前系统不支持' };
-
-    const action = computePeekAction(peekSnapshot, (entry) => isPeekEntryMinimized(win32, entry));
-    if (action === 'restore' && peekSnapshot) {
+    if (!ensureWin32()) return { ok: false, error: '当前系统不支持' };
+    getDesktopPeekState();
+    if (computePeekAction(peekSnapshot) === 'restore') {
       const snap = peekSnapshot;
-      peekSnapshot = null;
-      let restoredCount = 0;
-      const SW_RESTORE = 9;
-      // Restore in reverse Z-order (bottom to top) to preserve original stacking.
-      for (let i = snap.windows.length - 1; i >= 0; i--) {
-        const entry = snap.windows[i];
-        try {
-          const hwnd = win32.koffi.as(BigInt(entry.hwndStr), 'void *');
-          if (win32.IsWindow(hwnd) && win32.IsIconic(hwnd)) {
-            win32.ShowWindowAsync(hwnd, SW_RESTORE);
-            restoredCount += 1;
-          }
-        } catch {
-          // ignore closed window
-        }
+      let count = 0;
+      const failed = [];
+      // Restore bottom to top, retaining failed requests for another attempt.
+      for (const entry of snap.windows.reverse()) {
+        const hwnd = target(entry.id);
+        if (!hwnd) continue;
+        if (api.ShowWindowAsync(hwnd, 9)) count++;
+        else failed.unshift(entry);
       }
       if (snap.savedMainWindow) {
-        const mw = getMainWindow?.();
-        if (mw && !mw.isDestroyed() && mw.isMinimized()) {
-          mw.restore();
-          restoredCount += 1;
-        }
+        snap.main.restore();
+        snap.savedMainWindow = false;
+        count++;
       }
-      if (snap.foregroundHwndStr) {
-        try {
-          const fgHwnd = win32.koffi.as(BigInt(snap.foregroundHwndStr), 'void *');
-          if (win32.IsWindow(fgHwnd)) {
-            win32.SetForegroundWindow(fgHwnd);
-          }
-        } catch {
-          // ignore
-        }
-      }
-      return { ok: true, action: 'restored', count: restoredCount };
+      const fg = snap.foreground && target(snap.foreground);
+      if (fg) api.SetForegroundWindow(fg);
+      snap.windows = failed;
+      if (!failed.length) peekSnapshot = null;
+      return { ok: !failed.length, action: 'restored', count };
     }
-
-    // Minimize visible normal top-level windows and remember them.
-    let foregroundHwndStr = '';
-    try {
-      const fg = win32.GetForegroundWindow();
-      if (fg && win32.IsWindow(fg)) {
-        foregroundHwndStr = win32.koffi.address(fg).toString();
-      }
-    } catch {
-      foregroundHwndStr = '';
+    const foreground = describe(api.GetForegroundWindow())?.controlId;
+    const windows = [];
+    for (const { id, hwnd, style, rect } of candidates()) {
+      if (isWindowCloaked(api, hwnd) || (api.GetWindow(hwnd, 4) && !(style & 0x40000))) continue;
+      if (!rect || rect[2] - rect[0] <= 1 || rect[3] - rect[1] <= 1) continue;
+      if (target(id) && api.ShowWindowAsync(hwnd, 6)) windows.push({ id, pending: true });
     }
-
-    const targets = [];
-    const GWL_EXSTYLE = -20;
-    const WS_EX_TOOLWINDOW = 0x00000080;
-    const WS_EX_APPWINDOW = 0x00040000;
-    const GW_OWNER = 4;
-
-    const cb = win32.koffi.register((hwnd, _lp) => {
-      try {
-        if (!win32.IsWindowVisible(hwnd) || win32.IsIconic(hwnd)) return true;
-        const pidArr = [0];
-        win32.GetWindowThreadProcessId(hwnd, pidArr);
-        if (!pidArr[0] || pidArr[0] === process.pid) return true;
-        const exStyle = win32.GetWindowLongW(hwnd, GWL_EXSTYLE);
-        if ((exStyle & WS_EX_TOOLWINDOW) !== 0) return true;
-        const cls = readWindowClass(win32, hwnd);
-        if (DESKTOP_CLASSES.has(cls)) return true;
-        if (isWindowCloaked(win32, hwnd)) return true;
-        const title = readWindowText(win32, hwnd);
-        if (!title || SKIP_TITLES.has(title)) return true;
-        const rect = new Int32Array(4);
-        if (win32.GetWindowRect(hwnd, rect)) {
-          if (rect[2] - rect[0] <= 1 || rect[3] - rect[1] <= 1) return true;
-        }
-        const owner = win32.GetWindow(hwnd, GW_OWNER);
-        if (owner && (exStyle & WS_EX_APPWINDOW) === 0) return true;
-
-        targets.push({ hwnd, hwndStr: win32.koffi.address(hwnd).toString(), title });
-      } catch {
-        // skip
-      }
-      return true;
-    }, win32.koffi.pointer(win32.EnumWindowsProc));
-
-    try {
-      win32.EnumWindows(cb, 0);
-    } finally {
-      win32.koffi.unregister(cb);
-    }
-
-    let savedMainWindow = false;
-    const mw = getMainWindow?.();
-    if (mw && !mw.isDestroyed() && mw.isVisible() && !mw.isMinimized()) {
-      mw.minimize();
-      savedMainWindow = true;
-    }
-
-    const SW_MINIMIZE = 6;
-    const savedWindows = [];
-    for (const t of targets) {
-      try {
-        win32.ShowWindowAsync(t.hwnd, SW_MINIMIZE);
-        savedWindows.push({ hwndStr: t.hwndStr, title: t.title });
-      } catch {
-        // skip
-      }
-    }
-
-    const total = savedWindows.length + (savedMainWindow ? 1 : 0);
-    if (total === 0) {
-      peekSnapshot = null;
-      return { ok: true, action: 'empty', count: 0 };
-    }
-
-    peekSnapshot = {
-      windows: savedWindows,
-      foregroundHwndStr,
-      savedMainWindow,
-      savedAt: Date.now(),
-    };
-    return { ok: true, action: 'minimized', count: total };
+    const main = getMainWindow?.();
+    const savedMainWindow = !!(main && !main.isDestroyed() && main.isVisible() && !main.isMinimized());
+    if (savedMainWindow) main.minimize();
+    const count = windows.length + Number(savedMainWindow);
+    if (count) peekSnapshot = { windows, main, savedMainWindow, foreground, savedAt: Date.now() };
+    return { ok: true, action: count ? 'minimized' : 'empty', count };
   }
 
   return {
+    supported: () => !!ensureWin32(),
+    recoverClickThrough,
     listOpenWindows,
     focusWindow,
     isFullscreenAppActive,

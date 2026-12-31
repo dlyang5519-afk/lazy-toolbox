@@ -36,7 +36,7 @@ public class ClipboardPushActivity extends Activity {
 
         ClipData.Item item = clip.getItemAt(0);
         final Uri uri = item.getUri();
-        final CharSequence textCs = item.coerceToText(this);
+        final CharSequence textCs = uri == null ? item.coerceToText(this) : item.getText();
         final String text = textCs == null ? "" : textCs.toString().trim();
 
         new Thread(() -> {
@@ -57,6 +57,7 @@ public class ClipboardPushActivity extends Activity {
                     try (InputStream in = cr.openInputStream(uri)) {
                         if (in == null) throw new IllegalStateException("无法读取图片");
                         PcHttpHelper.uploadStream(origin, in, name, mime, "android-tile");
+                        LazyPrefs.setLastSentSignature(this, "u:" + uri);
                     }
                     toastAndFinish("图片已发到电脑，直接 Ctrl+V");
                     return;
@@ -75,7 +76,7 @@ public class ClipboardPushActivity extends Activity {
             String opId = java.util.UUID.randomUUID().toString();
             try {
                 PcHttpHelper.postTextClip(origin, text, "android-tile", false, opId);
-                LazyPrefs.setLastSentSignature(this, "t:" + text.hashCode());
+                LazyPrefs.setLastSentSignature(this, LazyPrefs.textSignature(text));
                 toastAndFinish("已发到电脑，直接 Ctrl+V");
             } catch (Exception e) {
                 LazyPrefs.enqueuePendingShare(this, text, false, opId);

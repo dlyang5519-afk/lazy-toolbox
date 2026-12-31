@@ -180,6 +180,7 @@ export interface NetworkSnapshot {
 }
 
 export interface BootstrapPayload {
+  eventVersion?: string;
   revision: number;
   reminders: Reminder[];
   waterLogs: Record<string, number>;

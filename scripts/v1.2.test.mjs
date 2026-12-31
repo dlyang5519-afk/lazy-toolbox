@@ -32,7 +32,7 @@ test('buildDropFilesBuffer builds valid UTF-16LE DROPFILES payload with double n
   assert.equal(buildDropFilesBuffer([]), null);
 });
 
-test('prepareNamedClipboardFile preserves readable Chinese names, sanitizes reserved/illegal names, and prunes old stages', () => {
+test('prepareNamedClipboardFile preserves readable Chinese names, sanitizes reserved/illegal names, and prunes old stages', async () => {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'lazybox-stage-test-'));
   try {
     const uploadsDir = path.join(tmpRoot, 'uploads');
@@ -44,7 +44,7 @@ test('prepareNamedClipboardFile preserves readable Chinese names, sanitizes rese
     assert.equal(sanitizeClipboardFileName('CON.txt'), 'CON_file.txt');
     assert.equal(sanitizeClipboardFileName('nul'), 'nul_file');
 
-    const staged = prepareNamedClipboardFile(srcFile, '季度报告?.pdf', uploadsDir);
+    const staged = await prepareNamedClipboardFile(srcFile, '季度报告?.pdf', uploadsDir);
     assert.ok(staged && fs.existsSync(staged));
     assert.equal(path.basename(staged), '季度报告_.pdf');
     assert.equal(fs.readFileSync(staged, 'utf8'), 'hello-pdf');
@@ -63,7 +63,7 @@ test('prepareNamedClipboardFile preserves readable Chinese names, sanitizes rese
     const expTime = new Date(Date.now() - 45 * 60_000);
     fs.utimesSync(expiredDir, expTime, expTime);
 
-    prepareNamedClipboardFile(srcFile, '最新.pdf', uploadsDir);
+    await prepareNamedClipboardFile(srcFile, '最新.pdf', uploadsDir);
     const remaining = fs.readdirSync(stageRoot);
     assert.ok(remaining.length <= 10, `expected <=10 staged dirs, got ${remaining.length}`);
     assert.equal(remaining.includes('expired'), false);

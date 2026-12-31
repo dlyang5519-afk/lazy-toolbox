@@ -18,11 +18,11 @@ export function registerReminderRoutes(app, ctx) {
       const { id } = req.params;
       const rem = readDb().reminders.find(r => r.id === id);
       if (!rem) return res.status(404).json({ error: '提醒不存在' });
-      const { slotKey, minutes, done } = req.body || {};
+      const { slotKey, minutes, done, opId } = req.body || {};
       if (['checkin', 'snooze'].includes(kind) && !validSlot(rem, slotKey)) {
         return res.status(400).json({ error: '无效 slotKey' });
       }
-      const reminder = perform(kind, id, { slotKey, minutes, done, patch: req.body });
+      const reminder = perform(kind, id, { slotKey, minutes, done, opId: validId(opId) ? opId : undefined, patch: req.body });
       res.json(kind === 'delete' ? { ok: true } : { reminder });
     };
   }

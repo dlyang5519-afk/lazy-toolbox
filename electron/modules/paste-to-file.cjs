@@ -1,5 +1,6 @@
 const fs = require('node:fs');
 const path = require('node:path');
+const { writeExclusive } = require('../../server/clipboard.cjs');
 const { execFile } = require('node:child_process');
 
 function formatStamp(date = new Date()) {
@@ -10,14 +11,17 @@ function formatStamp(date = new Date()) {
   );
 }
 
-function uniqueFilePath(dir, stem, ext) {
-  let candidate = path.join(dir, `${stem}${ext}`);
-  let n = 2;
-  while (fs.existsSync(candidate)) {
-    candidate = path.join(dir, `${stem}_${n}${ext}`);
-    n += 1;
+async function writeUnique(dir, stem, ext, data) {
+  await fs.promises.mkdir(dir, {recursive:true});
+  for (let n = 1; ; n++) {
+    const target = path.join(dir, stem + (n === 1 ? '' : '_' + n) + ext);
+    try {
+      await writeExclusive(target, data);
+      return target;
+    } catch (err) {
+      if (err.code !== 'EEXIST') throw err;
+    }
   }
-  return candidate;
 }
 
 function createPasteToFileManager({
@@ -32,7 +36,7 @@ function createPasteToFileManager({
 
   function queryExplorerDir(hwnd, title) {
     return new Promise((resolve) => {
-      if (!hwnd || !fs.existsSync(scriptPath)) {
+      if (!hwnd) {
         resolve('');
         return;
       }
@@ -40,23 +44,14 @@ function createPasteToFileManager({
         'powershell.exe',
         ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptPath, String(hwnd), String(title || '')],
         { windowsHide: true, timeout: 3500, encoding: 'utf8' },
-        (err, stdout) => {
+        async (err, stdout) => {
           if (err) {
             resolve('');
             return;
           }
           const dir = String(stdout || '').trim().split(/\r?\n/)[0]?.trim() || '';
-          if (dir && fs.existsSync(dir)) {
-            try {
-              if (fs.statSync(dir).isDirectory()) {
-                resolve(dir);
-                return;
-              }
-            } catch {
-              // ignore
-            }
-          }
-          resolve('');
+          const stat = dir && await fs.promises.stat(dir).catch(() => null);
+          resolve(stat?.isDirectory() ? dir : '');
         }
       );
     });
@@ -81,47 +76,31 @@ function createPasteToFileManager({
   }
 
   async function pasteNow(opts = {}) {
-    const { dir, label } = await resolveTargetDirectory(opts.target);
-    fs.mkdirSync(dir, { recursive: true });
+    // Snapshot the clipboard before waiting for the Explorer directory lookup.
     const stamp = formatStamp();
-
-    // 1) Image first (classic PasteEx workflow)
-    try {
-      const img = clipboard.readImage();
-      if (img && !img.isEmpty()) {
-        const png = img.toPNG();
-        if (png && png.length > 0) {
-          const outPath = uniqueFilePath(dir, `贴图_${stamp}`, '.png');
-          fs.writeFileSync(outPath, png);
-          const fileName = path.basename(outPath);
-          showSimpleNotification?.(
-            `已存入「${label}」`,
-            `${fileName}（点击定位文件）`,
-            () => shell.showItemInFolder(outPath)
-          );
-          return { ok: true, kind: 'image', path: outPath, fileName, dirLabel: label };
-        }
-      }
-    } catch (err) {
-      console.warn('[paste-to-file] image read failed:', err?.message || err);
+    let image, text;
+    try { image = clipboard.readImage(); } catch {}
+    const isImage = image && !image.isEmpty();
+    if (!isImage) {
+      try { text = clipboard.readText(); } catch {}
     }
-
-    // 2) Text fallback
-    try {
-      const text = String(clipboard.readText() || '');
-      if (text.trim()) {
-        const outPath = uniqueFilePath(dir, `剪贴文本_${stamp}`, '.txt');
-        fs.writeFileSync(outPath, text, 'utf8');
+    if (isImage || text?.trim()) {
+      try {
+        const { dir, label } = await resolveTargetDirectory(opts.target);
+        const outPath = isImage
+          ? await writeUnique(dir, `贴图_${stamp}`, '.png', image.toPNG())
+          : await writeUnique(dir, `剪贴文本_${stamp}`, '.txt', text);
         const fileName = path.basename(outPath);
         showSimpleNotification?.(
           `已存入「${label}」`,
           `${fileName}（点击定位文件）`,
           () => shell.showItemInFolder(outPath)
         );
-        return { ok: true, kind: 'text', path: outPath, fileName, dirLabel: label };
+        return { ok:true, kind:isImage ? 'image' : 'text', path:outPath, fileName, dirLabel:label };
+      } catch (err) {
+        console.warn('[paste-to-file]', err.message);
+        return {ok:false, error:err.message};
       }
-    } catch (err) {
-      console.warn('[paste-to-file] text read failed:', err?.message || err);
     }
 
     showSimpleNotification?.('剪贴板为空', '先复制一张图片或一段文字再按快捷键');
@@ -131,4 +110,4 @@ function createPasteToFileManager({
   return { pasteNow, resolveTargetDirectory };
 }
 
-module.exports = { createPasteToFileManager };
+module.exports = { createPasteToFileManager, formatStamp, writeUnique };

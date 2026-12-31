@@ -24,6 +24,12 @@ import java.util.Set;
 public final class RecentPhoneFilesHelper {
     private RecentPhoneFilesHelper() {}
 
+    static boolean hasImagePermission(Context ctx) {
+        String permission = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+            ? Manifest.permission.READ_MEDIA_IMAGES : Manifest.permission.READ_EXTERNAL_STORAGE;
+        return ContextCompat.checkSelfPermission(ctx, permission) == PackageManager.PERMISSION_GRANTED;
+    }
+
     public static boolean hasStoragePermission(Context ctx) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             return ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_MEDIA_IMAGES)

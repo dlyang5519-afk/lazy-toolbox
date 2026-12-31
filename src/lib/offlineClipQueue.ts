@@ -35,20 +35,21 @@ function makeQueueId() {
   return `q_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
 }
 
-async function putItem(item: OfflineQueuedClip): Promise<OfflineQueuedClip> {
+async function writeQueue(change: (store: IDBObjectStore) => void): Promise<void> {
   const db = await openDb();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, 'readwrite');
-    tx.objectStore(STORE_NAME).put(item);
-    tx.oncomplete = () => {
-      db.close();
-      resolve(item);
-    };
-    tx.onerror = () => {
-      db.close();
-      reject(tx.error || new Error('Queue write failed'));
-    };
-  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      tx.oncomplete = () => resolve();
+      tx.onerror = tx.onabort = () => reject(tx.error || new Error('Queue write failed'));
+      change(tx.objectStore(STORE_NAME));
+    });
+  } finally { db.close(); }
+}
+
+async function putItem(item: OfflineQueuedClip): Promise<OfflineQueuedClip> {
+  await writeQueue(store => store.put(item));
+  return item;
 }
 
 export async function enqueueOfflineText(text: string, openOnPc = false, id = makeQueueId()): Promise<OfflineQueuedClip> {
@@ -93,7 +94,7 @@ export async function listOfflineQueue(): Promise<OfflineQueuedClip[]> {
         items.sort((a, b) => b.createdAt - a.createdAt);
         resolve(items);
       };
-      req.onerror = () => {
+      req.onerror = tx.onabort = () => {
         db.close();
         resolve([]);
       };
@@ -103,24 +104,11 @@ export async function listOfflineQueue(): Promise<OfflineQueuedClip[]> {
   }
 }
 
-export async function removeOfflineQueueItem(id: string): Promise<void> {
+export async function removeOfflineQueueItem(id: string): Promise<boolean> {
   try {
-    const db = await openDb();
-    await new Promise<void>((resolve) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      tx.objectStore(STORE_NAME).delete(id);
-      tx.oncomplete = () => {
-        db.close();
-        resolve();
-      };
-      tx.onerror = () => {
-        db.close();
-        resolve();
-      };
-    });
-  } catch {
-    // ignore
-  }
+    await writeQueue(store => store.delete(id));
+    return true;
+  } catch { return false; }
 }
 
 export async function flushOfflineQueue(
@@ -135,15 +123,22 @@ export async function flushOfflineQueue(
   let flushed = 0;
   let failed = false;
   // Send oldest first to preserve chronological order
-  for (const item of [...items].reverse()) {
+  for (const item of items.reverse()) {
     if (shouldStop?.()) break;
     try {
       if (item.kind === 'text' && item.text) {
         await senders.sendText(item.id, item.text, item.openOnPc);
       } else if (item.blob && item.fileName) {
         await senders.sendFile(item.id, item.blob, item.fileName);
+      } else {
+        failed = true;
+        continue;
       }
-      await removeOfflineQueueItem(item.id);
+      if (shouldStop?.()) break;
+      if (!await removeOfflineQueueItem(item.id)) {
+        failed = true;
+        break;
+      }
       flushed += 1;
     } catch {
       failed = true;

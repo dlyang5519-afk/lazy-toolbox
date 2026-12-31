@@ -88,7 +88,10 @@ export function useToolboxSync({
   const changesRef = useRef<Changes>(loadChanges());
   const libraryRunning = useRef<Promise<void> | null>(null);
   const libraryQueued = useRef<{ pushClipboard: boolean } | null>(null);
-  const discoveredOnceRef = useRef(false);
+  const discoverAfter = useRef(0);
+  const version = useRef<string | undefined>(undefined);
+  const received = useRef({ clips:0, settings:0, software:0 });
+  const clipPull = useRef({ running:false, dirty:false });
 
   const isNetworkError = (err: unknown) => {
     const status = (err as { status?: number })?.status;
@@ -96,12 +99,18 @@ export function useToolboxSync({
   };
 
   const applyRemoteClips = useCallback(
-    (remote: ClipItem[]) => setClips(projectClips(remote, changesRef.current)),
+    (remote: ClipItem[]) => {
+      received.current.clips++;
+      setClips(projectClips(remote, changesRef.current));
+    },
     [setClips]
   );
 
   const applyRemoteSettings = useCallback(
-    (remote: AppSettings) => setSettings(projectSettings(remote, changesRef.current)),
+    (remote: AppSettings) => {
+      received.current.settings++;
+      setSettings(projectSettings(remote, changesRef.current));
+    },
     [setSettings]
   );
 
@@ -167,6 +176,20 @@ export function useToolboxSync({
   }, [publish]);
   drainRef.current = drain;
 
+  const refreshClips = useCallback(async () => {
+    const pull = clipPull.current;
+    if (pull.running) { pull.dirty = true; return; }
+    pull.running = true;
+    try {
+      do {
+        pull.dirty = false;
+        const origin = getServerOrigin();
+        const result = await api.getClips().catch(() => null);
+        if (result && mounted.current && !pull.dirty && origin === getServerOrigin()) applyRemoteClips(result.clips);
+      } while (pull.dirty && mounted.current);
+    } finally { pull.running = false; }
+  }, [applyRemoteClips]);
+
   const openSse = useCallback(() => {
     const origin = getServerOrigin();
     const current = sseRef.current;
@@ -176,16 +199,14 @@ export function useToolboxSync({
     const es = new EventSource(`${origin}/api/events`);
     sseRef.current = es;
 
-    es.addEventListener('reminders:changed', () => { void refresh.current(true, false); });
+    const listen = (name: string, handle: (event: Event) => void) =>
+      es.addEventListener(name, event => {
+        if (es === sseRef.current && mounted.current && origin === getServerOrigin()) handle(event);
+      });
 
-    es.addEventListener('clips:changed', () => {
-      api
-        .getClips()
-        .then((res) => applyRemoteClips(res.clips))
-        .catch(() => {});
-    });
-
-    es.addEventListener('settings:changed', (e) => {
+    listen('reminders:changed', () => { void refresh.current(true, false); });
+    listen('clips:changed', () => { void refreshClips(); });
+    listen('settings:changed', (e) => {
       try {
         const data = JSON.parse((e as MessageEvent).data);
         if (data?.settings) applyRemoteSettings(data.settings);
@@ -194,16 +215,19 @@ export function useToolboxSync({
       }
     });
 
-    es.addEventListener('software:updated', (e) => {
+    listen('software:updated', (e) => {
       try {
         const data = JSON.parse((e as MessageEvent).data);
-        if (Array.isArray(data?.software)) setSoftware(data.software);
+        if (Array.isArray(data?.software)) {
+          received.current.software++;
+          setSoftware(data.software);
+        }
       } catch {
         // ignore
       }
     });
 
-    es.addEventListener('reminder:due', (e) => {
+    listen('reminder:due', (e) => {
       try {
         const payload = JSON.parse((e as MessageEvent).data) as DueReminderEvent;
         if (window.lazyDesktop?.hasInteractivePopup && settingsRef.current.pcNativeToast) {
@@ -215,16 +239,17 @@ export function useToolboxSync({
       }
     });
 
-    es.addEventListener('reminder:resolved', (e) => {
+    listen('reminder:resolved', (e) => {
       try {
         const data = JSON.parse((e as MessageEvent).data) as {
           reminderId?: string;
           slotKey?: string;
           type?: string;
+          at?: number;
         };
         setAlerts(items => items.filter(item => {
           if (item.isTest) return true;
-          if (data.type === 'water' && item.type === 'water') return false;
+          if (!data.reminderId && data.type === 'water' && item.type === 'water') return !!data.at && data.at < item.firedAt;
           return data.reminderId !== item.reminderId || !!(data.slotKey && data.slotKey !== item.slotKey);
         }));
       } catch {
@@ -233,16 +258,18 @@ export function useToolboxSync({
     });
 
     es.onerror = () => { if (sseRef.current === es) setConnectionStatus('offline'); };
-    let reconnect = false;
     es.onopen = () => {
-      if (es !== sseRef.current) return;
-      setConnectionStatus('online');
-      if (reconnect) void refresh.current();
-      else void refresh.current(true, false); // cover the gap between bootstrap and subscribe
-      reconnect = true;
+      if (es === sseRef.current && origin === getServerOrigin()) setConnectionStatus('online');
     };
+    let first = true;
+    listen('connected', e => {
+      const connected = JSON.parse((e as MessageEvent).data);
+      // The event cursor also covers settings, software and clips, not only reminders.
+      if (!first || !version.current || version.current !== connected.version) void refresh.current();
+      first = false;
+    });
   }, [
-    applyRemoteClips,
+    refreshClips,
     applyRemoteSettings,
     closeSse,
     setAlerts,
@@ -265,6 +292,7 @@ export function useToolboxSync({
           const stale = () => origin !== getServerOrigin() || !mounted.current;
           try {
             // 1. Flush offline settings first, then clip edits/deletes.
+            const settingsVersion = received.current.settings;
             const changeRes = await flushChanges(
               changesRef.current,
               {
@@ -275,7 +303,7 @@ export function useToolboxSync({
               stale
             );
             if (stale()) continue;
-            if (changeRes.latestSettings) {
+            if (changeRes.latestSettings && settingsVersion === received.current.settings) {
               applyRemoteSettings(changeRes.latestSettings);
             }
 
@@ -343,7 +371,7 @@ export function useToolboxSync({
                         });
                       },
                       sendFile: async (id, blob, fileName) => {
-                        await api.uploadClipFile(blob, fileName, '', id);
+                        await api.uploadClipFile(blob, fileName, '', id, true);
                       },
                     },
                     stale
@@ -353,12 +381,7 @@ export function useToolboxSync({
             // 5. Refresh queue & clips + surface offline fallback.
             await refreshPendingQueue();
             if (!stale() && (changeRes.clipsUpdated || shareSent > 0 || queueRes.flushed > 0)) {
-              api
-                .getClips()
-                .then((res) => {
-                  if (!stale()) applyRemoteClips(res.clips);
-                })
-                .catch(() => {});
+              void refreshClips();
             }
             const totalFlushed = shareSent + queueRes.flushed;
             if (totalFlushed > 0) {
@@ -379,7 +402,7 @@ export function useToolboxSync({
       });
       return libraryRunning.current;
     },
-    [applyRemoteClips, applyRemoteSettings, pushToast, refreshPendingQueue, settingsRef]
+    [refreshClips, applyRemoteSettings, pushToast, refreshPendingQueue, settingsRef]
   );
 
   // Serialize pull, push and replay. A new gesture during an HTTP request
@@ -394,6 +417,8 @@ export function useToolboxSync({
         const origin = getServerOrigin();
         try {
           await drain();
+          if (!mounted.current || origin !== getServerOrigin()) continue;
+          const before = { ...received.current };
           const data = bootstrap ? await api.bootstrap() : null;
           if (origin !== getServerOrigin() || !mounted.current) continue;
           const { pending, legacy } = state.current;
@@ -406,26 +431,29 @@ export function useToolboxSync({
             throw Error('电脑端尚未支持操作确认');
           }
           const drained = await drain();
+          if (!mounted.current || origin !== getServerOrigin()) continue;
           const local = state.current;
           if (sending || drained || local.pending.length || remote.revision !== local.revision || local.revision === undefined) {
             publish(reconcile(local, remote, ack));
           }
-          if (
-            state.current.pending.length > 0 ||
-            (remote.revision !== undefined && (state.current.revision ?? -1) > remote.revision)
-          ) {
+          if (state.current.pending.length > 0) {
             queued.current = Math.max(1, queued.current);
           }
           if (data) {
-            discoveredOnceRef.current = false;
-            applyRemoteClips(data.clips);
-            setSoftware(data.software);
-            applyRemoteSettings(data.settings);
+            discoverAfter.current = 0;
+            version.current = data.eventVersion;
+            if (clipPull.current.running) clipPull.current.dirty = true;
+            // A slow snapshot may finish after a newer push or the reply to an edit.
+            if (before.clips === received.current.clips) applyRemoteClips(data.clips);
+            if (before.software === received.current.software) setSoftware(data.software);
+            if (before.settings === received.current.settings) applyRemoteSettings(data.settings);
             setNetwork(data.network);
             if (androidBridge.isAvailable()) {
               androidBridge.configureSync({ pcOrigin: origin }).catch(() => {});
             }
-            api.apkInfo().then(setApkInfo).catch(() => {});
+            api.apkInfo().then(info => {
+              if (mounted.current && origin === getServerOrigin()) setApkInfo(info);
+            }).catch(() => {});
             openSse();
             void flushLibrary(true);
           } else if (hasPendingChanges(changesRef.current)) {
@@ -434,10 +462,11 @@ export function useToolboxSync({
           setConnectionStatus('online');
         } catch {
           if (origin !== getServerOrigin()) continue;
-          if (bootstrap && isAndroidShell() && androidBridge.isAvailable() && !discoveredOnceRef.current) {
-            discoveredOnceRef.current = true;
+          if (bootstrap && isAndroidShell() && androidBridge.isAvailable() && Date.now() >= discoverAfter.current) {
+            discoverAfter.current = Date.now() + 15000;
             const found = await androidBridge.discoverPc(3200).catch(() => ({ found: false as const }));
-            if (found.found && found.url && found.url !== origin && getServerOrigin() === origin) {
+            if (!mounted.current || getServerOrigin() !== origin) continue;
+            if (found.found && found.url && found.url !== origin) {
               setPcOrigin(setServerOrigin(found.url));
               queued.current = 2;
               continue;
@@ -509,13 +538,18 @@ export function useToolboxSync({
       }
     };
     const onVisible = () => { if (document.visibilityState === 'visible') onFocus(); };
+    const onOnline = () => {
+      discoverAfter.current = 0;
+      closeSse();
+      void syncWithServer();
+    };
     window.addEventListener('focus', onFocus);
-    window.addEventListener('online', onFocus);
+    window.addEventListener('online', onOnline);
     document.addEventListener('visibilitychange', onVisible);
     return () => {
       mounted.current = false;
       window.removeEventListener('focus', onFocus);
-      window.removeEventListener('online', onFocus);
+      window.removeEventListener('online', onOnline);
       document.removeEventListener('visibilitychange', onVisible);
       closeSse();
     };

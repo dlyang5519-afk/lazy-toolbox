@@ -5,6 +5,7 @@ const { pathToFileURL } = require('node:url');
 const {
   app,
   BrowserWindow,
+  BaseWindow,
   Menu,
   Notification,
   Tray,
@@ -13,6 +14,7 @@ const {
   ipcMain,
   nativeImage,
   nativeTheme,
+  powerMonitor,
   powerSaveBlocker,
   screen,
   shell,
@@ -20,7 +22,7 @@ const {
 
 const { createAppIndexer } = require('./apps.cjs');
 const { createAutoStartManager } = require('./modules/autostart.cjs');
-const { createClipboardSync } = require('./modules/clipboard-sync.cjs');
+const { createClipboardSync, subscribeClipboard } = require('./modules/clipboard-sync.cjs');
 const { createPopupManager } = require('./modules/popup.cjs');
 const { createWindowManager } = require('./modules/windows.cjs');
 const { createRecentFilesManager } = require('./modules/recent-files.cjs');
@@ -36,8 +38,11 @@ const PORT = Number(process.env.PORT) || 3838;
 const APP_URL = `http://127.0.0.1:${PORT}`;
 
 let mainWindow = null;
+let canShowMain = false, showRequested = false;
 let serverHandle = null;
 let isQuitting = false;
+let drained = false;
+let stopNetwork;
 let trayManager = null;
 
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
@@ -68,6 +73,13 @@ function getIconPath() {
 }
 
 function showMainWindow() {
+  if (isQuitting) return;
+  // A second launch can arrive while the worker is still binding the port.
+  // Only load the local URL once the service and desktop IPC are both ready.
+  if (!canShowMain) {
+    showRequested = true;
+    return;
+  }
   if (!mainWindow || mainWindow.isDestroyed()) {
     createWindow();
     return;
@@ -110,7 +122,7 @@ function openWeb(value) {
 
 function createWindow() {
   const isDark = nativeTheme.shouldUseDarkColors;
-  mainWindow = new BrowserWindow({
+  const win = mainWindow = new BrowserWindow({
     width: 1120,
     height: 760,
     minWidth: 820,
@@ -130,9 +142,10 @@ function createWindow() {
 
   mainWindow.removeMenu();
   mainWindow.loadURL(APP_URL);
-  mainWindow.once('ready-to-show', () => {
-    mainWindow.show();
-    mainWindow.focus();
+  win.once('ready-to-show', () => {
+    if (isQuitting || mainWindow !== win || win.isDestroyed()) return;
+    win.show();
+    win.focus();
   });
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (safeHttp(url)?.origin === APP_URL) return { action: 'allow', overrideBrowserWindowOptions: {
@@ -158,6 +171,8 @@ const autoStart = createAutoStartManager({ app, onChanged: () => trayManager?.re
 const clipboardSync = createClipboardSync({
   clipboard,
   nativeImage,
+  subscribe: notify => subscribeClipboard(app, BrowserWindow, notify, BaseWindow),
+  getWindow: () => BrowserWindow.getAllWindows()[0],
   getServerHandle: () => serverHandle,
   isQuitting: () => isQuitting,
 });
@@ -234,25 +249,7 @@ function buildHotkeyHandlers() {
   };
 }
 
-const DROPPED_FILES_MIME = {
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.webp': 'image/webp',
-  '.gif': 'image/gif',
-  '.bmp': 'image/bmp',
-  '.avif': 'image/avif',
-  '.heic': 'image/heic',
-  '.heif': 'image/heif',
-  '.mp4': 'video/mp4',
-  '.mov': 'video/quicktime',
-  '.mkv': 'video/x-matroska',
-  '.webm': 'video/webm',
-  '.avi': 'video/x-msvideo',
-  '.mp3': 'audio/mpeg',
-  '.m4a': 'audio/mp4',
-  '.wav': 'audio/wav',
-};
+const { mimeFor } = require('../server/clipboard.cjs');
 const stagedDropTokens = new Map();
 const dropTickets = new Map();
 
@@ -271,11 +268,13 @@ function pruneStagedDropTokens() {
   }
 }
 
-function openMainWithFiles(targetModule, filePaths) {
-  const validPaths = (Array.isArray(filePaths) ? filePaths : []).filter(
-    (p) => typeof p === 'string' && p && fs.existsSync(p) && fs.statSync(p).isFile()
-  );
-  if (validPaths.length === 0) return;
+async function openMainWithFiles(targetModule, filePaths) {
+  const validPaths = [];
+  for (const p of filePaths) {
+    if (typeof p !== 'string' || !p) continue;
+    if ((await fs.promises.stat(p).catch(() => null))?.isFile()) validPaths.push(p);
+  }
+  if (isQuitting || !validPaths.length) return 0;
   pruneStagedDropTokens();
   const token = crypto.randomBytes(12).toString('hex');
   stagedDropTokens.set(token, { targetModule, paths: validPaths, createdAt: Date.now() });
@@ -291,6 +290,7 @@ function openMainWithFiles(targetModule, filePaths) {
   } else if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.once('did-finish-load', sendPayload);
   }
+  return validPaths.length;
 }
 
 function registerDesktopIpc() {
@@ -315,36 +315,48 @@ function registerDesktopIpc() {
       const ticket = crypto.randomUUID();
       dropTickets.set(ticket, { filePath, createdAt: Date.now() });
       return { name: path.basename(filePath), ticket,
-        mimeType: DROPPED_FILES_MIME[path.extname(filePath).toLowerCase()] || 'application/octet-stream' };
+        mimeType: mimeFor(filePath, true) };
     });
   });
   ipcMain.on('desktop:ignore-clipboard-text', (_e, text) => clipboardSync.ignoreNextText(text));
 }
 
 async function quitCleanly() {
+  if (isQuitting) return;
   isQuitting = true;
-  if (serverHandle) {
-    try {
-      await serverHandle.stop();
-    } catch {
-      // ignore
+  try {
+    const cleanups = [
+      () => clipboardSync.stop(), () => windowManager.restoreAllClickThrough(),
+      () => dimmerManager?.destroy(), () => stopNetwork?.(), () => dockManager?.drain?.(),
+      () => serverHandle?.stop(),
+    ];
+    for (const cleanup of cleanups) {
+      try { await cleanup(); } catch (err) { console.warn('[quit]',err.message); }
     }
+  } finally {
+    drained = true;
+    app.quit();
   }
-  app.quit();
 }
 
 app.setAppUserModelId('cn.lazytoolbox.app');
-app.on('second-instance', () => showMainWindow());
+app.on('second-instance', showMainWindow);
 
 app.whenReady().then(async () => {
   try {
-    const serverEntry = pathToFileURL(path.join(__dirname, '..', 'server', 'index.mjs')).href;
+    windowManager.recoverClickThrough();
+    const serverEntry = pathToFileURL(path.join(__dirname, 'modules', 'desktop-server.mjs')).href;
     const mod = await import(serverEntry);
     const dataDir = getPortableDataDir();
     const distDir = path.join(__dirname, '..', 'dist');
     const apkPath = path.join(__dirname, '..', 'downloads', 'lazy-toolbox.apk');
 
-    serverHandle = await mod.startServer({
+    stopNetwork = require('./modules/network-change.cjs').watchAddresses(() => {
+      if (!isQuitting) serverHandle?.networkChanged().catch(console.warn);
+    });
+    serverHandle = await mod.startDesktopServer({
+      watchNetwork: Boolean(stopNetwork),
+      onExit: () => app.quit(),
       port: PORT,
       takeDrop(ticket) {
         pruneStagedDropTokens();
@@ -356,19 +368,23 @@ app.whenReady().then(async () => {
       distDir,
       apkPath: fs.existsSync(apkPath) ? apkPath : undefined,
       onNativeNotify: (title, body, event) => {
+        if (isQuitting) return;
         if (event) popupManager.show(event);
         else showSimpleNotification(title, body);
       },
       onReminderResolved: (resolved) => {
+        if (isQuitting) return;
         popupManager.handleResolved(resolved);
         dockManager?.refresh();
       },
       onClipAdded: (clip, meta) => {
+        if (isQuitting) return;
         clipboardSync.handleExternalClipAdded(clip, meta);
         dockManager?.refresh({ newClipAt: Date.now() });
       },
-      onOpenOnPc: openWeb,
+      onOpenOnPc: url => { if (!isQuitting) openWeb(url); },
       onSettingsChanged: (next) => {
+        if (isQuitting) return;
         clipboardSync.setEnabled(next?.autoSyncClipboard);
         if (!hotkeyManager.matchesSettings(next)) {
           hotkeyManager.registerAll(next, buildHotkeyHandlers());
@@ -378,6 +394,19 @@ app.whenReady().then(async () => {
       },
     });
 
+    let clockTimer;
+    function wake() {
+      if (isQuitting) return;
+      clipboardSync.refresh();
+      serverHandle.wake().catch(err => console.warn('[resume]',err.message));
+    }
+    powerMonitor.on('resume', wake);
+    if (process.platform === 'win32') app.on('browser-window-created', (_, win) => {
+      win.hookWindowMessage?.(0x001e, () => { // WM_TIMECHANGE reaches every window
+        clearTimeout(clockTimer);
+        clockTimer = setTimeout(wake, 50);
+      });
+    });
     dimmerManager = createDimmerManager({
       BrowserWindow,
       screen,
@@ -391,7 +420,6 @@ app.whenReady().then(async () => {
     launcher = createLauncherManager({
       app,
       BrowserWindow,
-      globalShortcut,
       ipcMain,
       nativeImage,
       nativeTheme,
@@ -466,19 +494,19 @@ app.whenReady().then(async () => {
     launcher.registerIpc();
     dockManager.registerIpc();
     pinImageManager.registerIpc();
-    clipboardSync.start(serverHandle.getSettings().autoSyncClipboard);
     hotkeyManager.registerAll(serverHandle.getSettings(), buildHotkeyHandlers());
     dockManager.start();
-    setTimeout(() => appIndexer?.warmUp(), 1500);
+    if (!autoStart.isAutoStartLaunch) setTimeout(() => appIndexer?.warmUp(), 1500);
 
     if (process.argv.includes('--enable-autostart')) {
       autoStart.setEnabled(true);
     }
-    if (!autoStart.isAutoStartLaunch) {
-      createWindow();
-    }
+    canShowMain = true;
+    if (showRequested || !autoStart.isAutoStartLaunch) showMainWindow();
+    clipboardSync.start(serverHandle.getSettings().autoSyncClipboard);
     trayManager.create();
   } catch (err) {
+    if (!serverHandle) await stopNetwork?.();
     console.error('[electron] failed to boot:', err);
     const { dialog } = require('electron');
     dialog.showErrorBox('懒人工具箱启动失败', String(err?.message || err));
@@ -486,7 +514,12 @@ app.whenReady().then(async () => {
   }
 });
 
-app.on('before-quit', () => {
+app.on('before-quit', event => {
+  if (!drained && serverHandle) {
+    event.preventDefault();
+    void quitCleanly();
+    return;
+  }
   isQuitting = true;
   clipboardSync.stop();
   windowManager?.restoreAllClickThrough?.();
@@ -506,5 +539,5 @@ app.on('will-quit', () => {
 });
 
 app.on('window-all-closed', () => {
-  if (isQuitting) app.quit();
+  if (drained) app.quit();
 });

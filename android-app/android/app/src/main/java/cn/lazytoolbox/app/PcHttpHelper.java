@@ -1,10 +1,9 @@
 package cn.lazytoolbox.app;
 
 import org.json.JSONObject;
-import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
-import java.io.DataOutputStream;
+import java.io.IOException;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
@@ -56,9 +55,6 @@ public final class PcHttpHelper {
     }
 
     public static String postTextClip(String origin, String text, String source, boolean openOnPc, String opId) throws Exception {
-        String base = LazyPrefs.normalizeOrigin(origin);
-        if (base.isEmpty()) throw new IllegalStateException("尚未配置电脑地址");
-
         JSONObject body = new JSONObject();
         body.put("text", text);
         body.put("opId", opId);
@@ -67,57 +63,39 @@ public final class PcHttpHelper {
             body.put("openOnPc", true);
         }
 
-        byte[] payload = body.toString().getBytes(StandardCharsets.UTF_8);
-        HttpURLConnection conn = (HttpURLConnection) new URL(base + "/api/clips/text").openConnection();
-        conn.setInstanceFollowRedirects(false);
-        conn.setConnectTimeout(4500);
-        conn.setReadTimeout(8000);
-        conn.setRequestMethod("POST");
-        conn.setDoOutput(true);
-        conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
-        conn.setFixedLengthStreamingMode(payload.length);
-
-        try (OutputStream os = conn.getOutputStream()) {
-            os.write(payload);
-            os.flush();
-        }
-
-        int code = conn.getResponseCode();
-        String respText = readAll(code >= 200 && code < 400 ? conn.getInputStream() : conn.getErrorStream());
-        conn.disconnect();
-        if (code < 200 || code >= 300) {
-            throw new IllegalStateException("HTTP " + code + ": " + respText);
-        }
-        return respText;
+        return post(origin, "/api/clips/text", body, 4500, 8000);
     }
 
     public static String postJson(String origin, String apiPath, JSONObject body) throws Exception {
-        String base = LazyPrefs.normalizeOrigin(origin);
-        if (base.isEmpty()) throw new IllegalStateException("尚未配置电脑地址");
+        return post(origin, apiPath, body, 2200, 3500);
+    }
 
+    private static String post(String origin, String apiPath, JSONObject body, int connect, int read) throws Exception {
         byte[] payload = (body == null ? new JSONObject() : body).toString().getBytes(StandardCharsets.UTF_8);
         String p = (apiPath != null && apiPath.startsWith("/")) ? apiPath : ("/" + apiPath);
-        HttpURLConnection conn = (HttpURLConnection) new URL(base + p).openConnection();
+        HttpURLConnection conn = connection(origin, p, connect, read);
+        try {
+            conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+            conn.setFixedLengthStreamingMode(payload.length);
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(payload);
+            }
+            return response(conn);
+        } finally {
+            conn.disconnect();
+        }
+    }
+
+    private static HttpURLConnection connection(String origin, String path, int connect, int read) throws Exception {
+        String base = LazyPrefs.normalizeOrigin(origin);
+        if (base.isEmpty()) throw new IllegalStateException("尚未配置电脑地址");
+        HttpURLConnection conn = (HttpURLConnection) new URL(base + path).openConnection();
         conn.setInstanceFollowRedirects(false);
-        conn.setConnectTimeout(2200);
-        conn.setReadTimeout(3500);
+        conn.setConnectTimeout(connect);
+        conn.setReadTimeout(read);
         conn.setRequestMethod("POST");
         conn.setDoOutput(true);
-        conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
-        conn.setFixedLengthStreamingMode(payload.length);
-
-        try (OutputStream os = conn.getOutputStream()) {
-            os.write(payload);
-            os.flush();
-        }
-
-        int code = conn.getResponseCode();
-        String respText = readAll(code >= 200 && code < 400 ? conn.getInputStream() : conn.getErrorStream());
-        conn.disconnect();
-        if (code < 200 || code >= 300) {
-            throw new IllegalStateException("HTTP " + code + ": " + respText);
-        }
-        return respText;
+        return conn;
     }
 
     static void syncReminders(android.content.Context ctx, String origin) throws Exception {
@@ -127,6 +105,7 @@ public final class PcHttpHelper {
         JSONObject response;
         int cursor = 0;
         do {
+            if (!origin.equals(LazyPrefs.getPcOrigin(ctx))) return;
             org.json.JSONArray batch = new org.json.JSONArray();
             while (cursor < actions.length() && batch.length() < 500) batch.put(actions.get(cursor++));
             response = new JSONObject(postJson(origin, "/api/sync/offline",
@@ -135,115 +114,110 @@ public final class PcHttpHelper {
             org.json.JSONArray ack = response.getJSONArray("acknowledged");
             for (int i = 0; i < ack.length(); i++) confirmed.put(ack.get(i));
         } while (cursor < actions.length());
-        if (LazyPrefs.install(ctx, response.getJSONArray("reminders"), response.getJSONObject("waterLogs"),
-            confirmed, null, response.getLong("revision"), true)) {
-            ReminderAlarmScheduler.rescheduleAll(ctx);
-            LazyWidgetProvider.refreshAll(ctx);
+        synchronized (LazyPrefs.class) {
+            if (!origin.equals(LazyPrefs.getPcOrigin(ctx)) ||
+                !LazyPrefs.install(ctx, response.getJSONArray("reminders"), response.getJSONObject("waterLogs"),
+                    confirmed, null, response.getLong("revision"), true)) return;
         }
+        ReminderAlarmScheduler.rescheduleAll(ctx);
+        LazyWidgetProvider.refreshAll(ctx);
     }
 
-    public static String uploadStream(
-        String origin,
-        InputStream input,
-        String fileName,
-        String mimeType,
-        String source
-    ) throws Exception {
-        String base = LazyPrefs.normalizeOrigin(origin);
-        if (base.isEmpty()) throw new IllegalStateException("尚未配置电脑地址");
+    public static String uploadStream(String origin, InputStream input, String fileName, String mimeType,
+                                      String source) throws Exception {
+        return uploadStream(origin, input, fileName, mimeType, source, null, -1);
+    }
 
-        String safeName = (fileName == null || fileName.trim().isEmpty())
-            ? ("share_" + System.currentTimeMillis())
+    static String uploadStream(String origin, InputStream input, String fileName, String mimeType,
+                               String source, String opId, long size) throws Exception {
+        String name = (fileName == null || fileName.trim().isEmpty()) ? ("share_" + System.currentTimeMillis())
             : fileName.replaceAll("[\\r\\n\"\\\\]", "_");
-        String safeMime = (mimeType == null || mimeType.trim().isEmpty())
-            ? "application/octet-stream"
-            : mimeType;
-        String safeSource = (source == null || source.isEmpty()) ? "android-share" : source;
-        String boundary = "----LazyBoxBoundary" + UUID.randomUUID().toString().replace("-", "");
-
-        HttpURLConnection conn = (HttpURLConnection) new URL(base + "/api/clips/upload").openConnection();
-        conn.setInstanceFollowRedirects(false);
-        conn.setConnectTimeout(5000);
-        conn.setReadTimeout(60000);
-        conn.setRequestMethod("POST");
-        conn.setDoOutput(true);
-        conn.setChunkedStreamingMode(16 * 1024);
-        conn.setRequestProperty("Content-Type", "multipart/form-data; boundary=" + boundary);
-
-        try (DataOutputStream out = new DataOutputStream(new BufferedOutputStream(conn.getOutputStream()))) {
-            // source field
-            out.write(("--" + boundary + "\r\n").getBytes(StandardCharsets.UTF_8));
-            out.write("Content-Disposition: form-data; name=\"source\"\r\n\r\n".getBytes(StandardCharsets.UTF_8));
-            out.write((safeSource + "\r\n").getBytes(StandardCharsets.UTF_8));
-
-            // file part
-            out.write(("--" + boundary + "\r\n").getBytes(StandardCharsets.UTF_8));
-            out.write(("Content-Disposition: form-data; name=\"file\"; filename=\"" + safeName + "\"\r\n")
-                .getBytes(StandardCharsets.UTF_8));
-            out.write(("Content-Type: " + safeMime + "\r\n\r\n").getBytes(StandardCharsets.UTF_8));
-
-            byte[] buf = new byte[16 * 1024];
-            int len;
-            while ((len = input.read(buf)) != -1) {
-                out.write(buf, 0, len);
+        String mime = mimeType == null || mimeType.trim().isEmpty() || mimeType.indexOf('\r') >= 0 || mimeType.indexOf('\n') >= 0
+            ? "application/octet-stream" : mimeType;
+        String boundary = "----LazyBoxBoundary" + UUID.randomUUID();
+        String field = "--" + boundary + "\r\nContent-Disposition: form-data; name=\"";
+        byte[] header = (field + "source\"\r\n\r\n" + (source == null || source.isEmpty() ? "android-share" : source) + "\r\n"
+            + (opId == null ? "" : field + "opId\"\r\n\r\n" + opId + "\r\n")
+            + field + "file\"; filename=\"" + name + "\"\r\nContent-Type: " + mime + "\r\n\r\n")
+            .getBytes(StandardCharsets.UTF_8);
+        byte[] tail = ("\r\n--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8);
+        HttpURLConnection conn = connection(origin, "/api/clips/upload", 5000, 60000);
+        try {
+            if (size >= 0) conn.setFixedLengthStreamingMode(header.length + size + tail.length);
+            else conn.setChunkedStreamingMode(64 * 1024);
+            conn.setRequestProperty("Content-Type", "multipart/form-data; boundary=" + boundary);
+            try (OutputStream out = new BufferedOutputStream(conn.getOutputStream())) {
+                out.write(header);
+                copy(input, out, size, Long.MAX_VALUE);
+                out.write(tail);
             }
-            out.write("\r\n".getBytes(StandardCharsets.UTF_8));
-            out.write(("--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8));
-            out.flush();
-        }
-
-        int code = conn.getResponseCode();
-        String respText = readAll(code >= 200 && code < 400 ? conn.getInputStream() : conn.getErrorStream());
-        conn.disconnect();
-        if (code < 200 || code >= 300) {
-            throw new IllegalStateException("HTTP " + code + ": " + respText);
-        }
-        return respText;
-    }
-
-    public static File downloadToFile(String urlStr, File destFile) throws Exception {
-        File parent = destFile.getParentFile();
-        if (parent != null && !parent.exists()) {
-            parent.mkdirs();
-        }
-        HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
-        conn.setInstanceFollowRedirects(false);
-        conn.setConnectTimeout(5000);
-        conn.setReadTimeout(60000);
-        conn.setRequestMethod("GET");
-        int code = conn.getResponseCode();
-        if (code < 200 || code >= 300) {
-            conn.disconnect();
-            throw new IllegalStateException("下载失败 HTTP " + code);
-        }
-        try (InputStream in = new BufferedInputStream(conn.getInputStream());
-             OutputStream out = new BufferedOutputStream(new FileOutputStream(destFile))) {
-            byte[] buf = new byte[16 * 1024];
-            int len;
-            long total = 0;
-            long limit = parent != null && "clip_sync".equals(parent.getName()) ? 15L << 20 : 512L << 20;
-            while ((len = in.read(buf)) != -1) {
-                if ((total += len) > limit) throw new java.io.IOException("下载文件过大");
-                out.write(buf, 0, len);
-            }
-            out.flush();
+            return response(conn);
         } finally {
             conn.disconnect();
         }
-        return destFile;
     }
 
-    private static String readAll(InputStream in) {
-        if (in == null) return "";
-        try (InputStream stream = in; ByteArrayOutputStream bos = new ByteArrayOutputStream()) {
-            byte[] buf = new byte[4096];
-            int len;
-            while ((len = stream.read(buf)) != -1) {
-                bos.write(buf, 0, len);
+    public static File downloadToFile(String urlStr, File destFile) throws Exception {
+        File dir = destFile.getParentFile();
+        long limit = dir != null && "clip_sync".equals(dir.getName()) ? 15L << 20 : 512L << 20;
+        return downloadToFile(urlStr, destFile, -1, limit, null);
+    }
+
+    static File downloadToFile(String urlStr, File destFile, long expected, long limit, MediaInbox inbox) throws Exception {
+        File parent = destFile.getAbsoluteFile().getParentFile();
+        if (parent != null && !parent.exists()) parent.mkdirs();
+        HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
+        File part = null;
+        try {
+            conn.setInstanceFollowRedirects(false);
+            conn.setConnectTimeout(5000);
+            conn.setReadTimeout(60000);
+            conn.setRequestProperty("Accept-Encoding", "identity");
+            if (inbox != null) inbox.track(conn);
+            int code = conn.getResponseCode();
+            if (code == 404 || code == 410) throw new java.io.FileNotFoundException("下载失败 HTTP " + code);
+            if (code != 200) throw new IOException("下载失败 HTTP " + code);
+            long declared = conn.getContentLength();
+            if (declared > limit || expected > limit) throw new IOException("下载文件过大");
+            if (expected >= 0 && declared >= 0 && declared != expected) throw new java.io.EOFException();
+            part = File.createTempFile(".incoming", ".part", parent);
+            try (InputStream in = conn.getInputStream(); OutputStream out = new FileOutputStream(part)) {
+                copy(in, out, expected >= 0 ? expected : declared, limit);
             }
-            return bos.toString("UTF-8");
-        } catch (Exception e) {
-            return "";
+            if (!part.renameTo(destFile)) throw new IOException();
+            part = null;
+            return destFile;
+        } finally {
+            if (part != null) part.delete();
+            conn.disconnect();
         }
+    }
+
+    static void copy(InputStream in, OutputStream out, long expected, long limit) throws IOException {
+        byte[] buf = new byte[64 * 1024];
+        long total = 0;
+        for (int len; (len = in.read(buf)) != -1;) {
+            if (Thread.currentThread().isInterrupted()) throw new java.io.InterruptedIOException();
+            total += len;
+            if (total > limit) throw new IOException("下载文件过大");
+            if (expected >= 0 && total > expected) throw new java.io.EOFException();
+            out.write(buf, 0, len);
+        }
+        if (expected >= 0 && total != expected) throw new java.io.EOFException();
+    }
+
+    private static String response(HttpURLConnection conn) throws IOException {
+        int code = conn.getResponseCode();
+        boolean ok = code >= 200 && code < 300;
+        String body = "";
+        try (InputStream stream = ok ? conn.getInputStream() : conn.getErrorStream()) {
+            if (stream != null) {
+                ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+                copy(stream, bytes, -1, 16L << 20);
+                body = bytes.toString("UTF-8");
+            }
+        }
+        if (!ok) throw new IllegalStateException("HTTP " + code + ": " + body);
+        return body;
     }
 }

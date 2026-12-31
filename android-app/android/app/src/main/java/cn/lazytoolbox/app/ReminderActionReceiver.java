@@ -9,8 +9,6 @@ import android.content.Intent;
 import android.widget.Toast;
 import org.json.JSONArray;
 import org.json.JSONObject;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public class ReminderActionReceiver extends BroadcastReceiver {
@@ -20,10 +18,8 @@ public class ReminderActionReceiver extends BroadcastReceiver {
     public static final String ACTION_WIDGET_MED = "cn.lazytoolbox.app.ACTION_WIDGET_MED";
     public static final String ACTION_WIDGET_COPY_CLIP = "cn.lazytoolbox.app.ACTION_WIDGET_COPY_CLIP";
 
-    private static final ExecutorService EXECUTOR = Executors.newSingleThreadExecutor();
-
-    private static final AtomicBoolean UPLOADING = new AtomicBoolean();
-    private static final AtomicBoolean RETRY = new AtomicBoolean();
+    private static final SyncQueue UPLOADS = new SyncQueue();
+    private static final AtomicBoolean QUEUED = new AtomicBoolean();
 
     @Override
     public void onReceive(Context context, Intent intent) {
@@ -111,22 +107,18 @@ public class ReminderActionReceiver extends BroadcastReceiver {
                 }
                 LazyPrefs.record(context, op, reminders, logs);
             }
-            ReminderAlarmScheduler.cancelResolved(context, water ? null : reminderId, water ? "water" : type, slotKey);
+            ReminderAlarmScheduler.cancelResolved(context, water ? null : reminderId, water ? "water" : type, slotKey, now);
             LazyWidgetProvider.refreshAll(context);
             ReminderAlarmScheduler.rescheduleAll(context);
             Toast.makeText(context, message, Toast.LENGTH_SHORT).show();
-            RETRY.set(true);
-            if (!UPLOADING.compareAndSet(false, true)) return;
+            if (!QUEUED.compareAndSet(false, true)) return;
             final PendingResult result = goAsync();
-            EXECUTOR.execute(() -> {
-                try {
-                    long start = android.os.SystemClock.elapsedRealtime();
-                    do {
-                        RETRY.set(false);
-                        PcHttpHelper.syncReminders(context, LazyPrefs.getPcOrigin(context));
-                    } while (RETRY.get() && android.os.SystemClock.elapsedRealtime() - start < 2000);
-                } catch (Exception ignored) { /* durable outbox will retry on reconnect */ }
-                finally { UPLOADING.set(false); result.finish(); }
+            UPLOADS.request(() -> {
+                // Release before reading the outbox. Any later tap queues a fresh pass.
+                QUEUED.set(false);
+                try { PcHttpHelper.syncReminders(context, LazyPrefs.getPcOrigin(context)); }
+                catch (Exception ignored) { /* durable outbox will retry on reconnect */ }
+                finally { result.finish(); }
             });
         } catch (Exception e) {
             Toast.makeText(context, "记录失败，请打开应用重试", Toast.LENGTH_SHORT).show();

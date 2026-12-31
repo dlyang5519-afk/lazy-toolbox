@@ -5,13 +5,7 @@ const crypto = require('node:crypto');
 const MAX_PINS = 6;
 const PAD = 8;
 
-function formatStamp(date = new Date()) {
-  const pad = (n) => String(n).padStart(2, '0');
-  return (
-    `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}_` +
-    `${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`
-  );
-}
+const { formatStamp, writeUnique } = require('./paste-to-file.cjs');
 
 function createPinImageManager({
   app,
@@ -74,13 +68,7 @@ function createPinImageManager({
       if (!entry) return { ok: false };
       const desktop = app.getPath('desktop');
       const stamp = formatStamp();
-      let outPath = path.join(desktop, `贴屏_${stamp}.png`);
-      let n = 2;
-      while (fs.existsSync(outPath)) {
-        outPath = path.join(desktop, `贴屏_${stamp}_${n}.png`);
-        n += 1;
-      }
-      await fs.promises.writeFile(outPath, entry.buffer, { flag: 'wx' });
+      const outPath = await writeUnique(desktop, `贴屏_${stamp}`, '.png', entry.buffer);
       showSimpleNotification?.('贴屏图片已存桌面', path.basename(outPath), () =>
         shell.showItemInFolder(outPath)
       );
@@ -95,41 +83,25 @@ function createPinImageManager({
     });
   }
 
-  async function resolveImageBuffer(clipId) {
-    const serverHandle = getServerHandle?.();
-
-    if (clipId && serverHandle) {
-      const clip = serverHandle.getClips().find((c) => c.id === clipId);
-      if (clip && clip.kind === 'image' && clip.storedName) {
-        const imgPath = path.join(serverHandle.getUploadsDir(), path.basename(clip.storedName));
-        if (fs.existsSync(imgPath)) {
-          return fs.promises.readFile(imgPath).catch(() => null);
-        }
-      }
+  let closed = false;
+  async function resolveImage(clipId) {
+    const server = getServerHandle?.();
+    async function stored(id) {
+      const clip = await server?.getClip(id);
+      if (closed || clip?.kind !== 'image' || !clip.storedName) return;
+      const file = path.join(server.getUploadsDir(), path.basename(clip.storedName));
+      const bytes = await fs.promises.readFile(file);
+      if (!closed && bytes.length) return decodeRaster(bytes);
     }
-
+    if (clipId) {
+      const image = await stored(clipId).catch(() => null);
+      if (closed || image) return image;
+    }
     try {
-      const img = clipboard.readImage();
-      if (img && !img.isEmpty()) {
-        const png = img.toPNG();
-        if (png && png.length > 0) return png;
-      }
-    } catch {
-      // ignore
-    }
-
-    // Fallback to most recent image clip in toolbox history
-    if (serverHandle) {
-      const latestImg = serverHandle.getClips().find((c) => c.kind === 'image' && c.storedName);
-      if (latestImg) {
-        const imgPath = path.join(serverHandle.getUploadsDir(), path.basename(latestImg.storedName));
-        if (fs.existsSync(imgPath)) {
-          return fs.promises.readFile(imgPath).catch(() => null);
-        }
-      }
-    }
-
-    return null;
+      const image = clipboard.readImage();
+      if (image && !image.isEmpty()) return image;
+    } catch { /* fall back to history */ }
+    return stored().catch(() => null);
   }
 
   async function decodeRaster(raw) {
@@ -161,13 +133,13 @@ function createPinImageManager({
 
   async function pinFromClipboardOrClip(clipId = '') {
     registerIpc();
-    const rawBuf = await resolveImageBuffer(clipId);
-    if (!rawBuf || rawBuf.length === 0) {
+    const img = await resolveImage(clipId);
+    if (closed) return { ok:false };
+    if (!img) {
       showSimpleNotification?.('没有可贴屏的图片', '先截图或复制一张图片再试');
       return { ok: false, error: '没有可贴屏的图片' };
     }
 
-    const img = await decodeRaster(rawBuf);
     if (img.isEmpty()) {
       showSimpleNotification?.('图片格式不支持', '请换一张 PNG/JPG 图片再试');
       return { ok: false, error: '图片无法解析' };
@@ -251,7 +223,7 @@ function createPinImageManager({
     win.webContents.once('did-finish-load', () => {
       if (win.isDestroyed()) return;
       win.webContents.send('pin:init', {
-        dataUrl: img.toDataURL(),
+        dataUrl: 'data:image/png;base64,' + pngBuffer.toString('base64'),
         scale: initialScale,
         opacity: 1,
       });
@@ -266,6 +238,7 @@ function createPinImageManager({
   }
 
   function destroyAll() {
+    closed = true;
     for (const entry of pins.values()) {
       try {
         if (entry.win && !entry.win.isDestroyed()) entry.win.destroy();

@@ -73,7 +73,7 @@ function normalizeDb(raw) {
   const db = {
     reminders: Array.isArray(raw?.reminders) ? raw.reminders : defaults.reminders,
     waterLogs: raw?.waterLogs && typeof raw.waterLogs === 'object' ? raw.waterLogs : {},
-    clips: Array.isArray(raw?.clips) ? raw.clips : [],
+    clips: Array.isArray(raw?.clips) ? raw.clips.filter(c => c && typeof c === 'object') : [],
     software,
     dismissedBuiltinSoftwareIds,
     settings: normalizeSettings(raw?.settings),
@@ -85,10 +85,49 @@ function normalizeDb(raw) {
   return db;
 }
 
+// A burst of unrelated gestures should not repeatedly encode the same large
+// immutable text. Cache bytes only for the burst, never a second resident DB.
+let hotClips, budget;
+function writeContents(fd, db) {
+  if (!db.clips?.some?.(c => c.text?.length > 8192)) return fs.writeFileSync(fd, JSON.stringify(db));
+  if (!hotClips) {
+    hotClips = new WeakMap();
+    budget = 16 * 1024 * 1024;
+    setTimeout(() => { hotClips = null; }, 3000).unref();
+  }
+  const { clips, ...fields } = db;
+  const head = JSON.stringify(fields).slice(0,-1);
+  const parts = [Buffer.from(head + (head === '{' ? '' : ',') + '"clips":[')];
+  for (const clip of clips) {
+    let encoded = hotClips.get(clip);
+    if (!encoded) {
+      encoded = Buffer.from(JSON.stringify(clip) + ',');
+      if (encoded.length > 8192 && encoded.length <= budget) {
+        hotClips.set(clip, encoded);
+        budget -= encoded.length;
+      }
+    }
+    parts.push(encoded);
+  }
+  parts[parts.length-1] = parts.at(-1).subarray(0,-1);
+  parts.push(Buffer.from(']}'));
+  // Writev can complete only part of a vector (e.g. many pinned clips).
+  const written = fs.writevSync(fd, parts);
+  let offset = written;
+  for (const part of parts) {
+    if (offset < part.length) fs.writeFileSync(fd, part.subarray(Math.max(0,offset)));
+    offset -= part.length;
+  }
+}
+
 export function writeJsonAtomic(dbPath, db) {
   const tmpPath = `${dbPath}.${process.pid}.${Date.now()}.tmp`;
+  let owned = false;
   try {
-    fs.writeFileSync(tmpPath, JSON.stringify(db), { flag: 'wx' });
+    const fd = fs.openSync(tmpPath, 'wx');
+    owned = true;
+    try { writeContents(fd, db); }
+    finally { fs.closeSync(fd); }
     for (let attempt = 0; ; attempt++) {
       try {
         fs.renameSync(tmpPath, dbPath);
@@ -99,7 +138,7 @@ export function writeJsonAtomic(dbPath, db) {
       }
     }
   } catch (err) {
-    try { fs.unlinkSync(tmpPath); } catch {}
+    if (owned) try { fs.unlinkSync(tmpPath); } catch {}
     throw err;
   }
 }
@@ -132,25 +171,40 @@ export function readDb() {
   }
 }
 
-export function mutateDb(mutator) {
+const reminderListeners = new Set();
+export function onRemindersChanged(fn) {
+  reminderListeners.add(fn);
+  return () => reminderListeners.delete(fn);
+}
+
+export function mutateDb(mutator, fields) {
   const previous = readDb();
-  const db = structuredClone(previous);
+  // Scoped callers never mutate outside their declared sections. The default
+  // remains a deep copy for general transactions, tests and migrations.
+  const db = fields ? { ...previous } : structuredClone(previous);
+  if (fields) for (const key of fields) db[key] = structuredClone(previous[key]);
   const result = mutator(db);
   if (result !== false) {
     writeDbAtomic(db);
     // Never unlink an attachment before its removal has been committed.
-    const retained = new Set(db.clips.map(c => c.storedName));
-    for (const clip of previous.clips) {
-      if (clip.storedName && !retained.has(clip.storedName)) removeStoredFile(clip.storedName);
+    if (db.clips !== previous.clips) {
+      const retained = new Set(db.clips.map(c => c.storedName));
+      for (const clip of previous.clips) {
+        if (clip.storedName && !retained.has(clip.storedName)) removeStoredFile(clip.storedName);
+      }
+    }
+    if (db.reminders !== previous.reminders) {
+      for (const wake of reminderListeners) {
+        try { wake(); } catch (err) { console.warn('[store] reminder listener:',err.message); }
+      }
     }
   }
   return result;
 }
 
 export function removeStoredFile(storedName) {
-  if (!storedName) return;
-  const safeName = path.basename(storedName);
-  const fullPath = path.join(getUploadsDir(), safeName);
+  if (typeof storedName !== 'string' || !storedName || storedName !== path.basename(storedName)) return;
+  const fullPath = path.join(getUploadsDir(), storedName);
   try {
     if (fs.existsSync(fullPath)) {
       fs.unlinkSync(fullPath);
@@ -165,6 +219,6 @@ export function cleanupExpiredClips() {
   const expired = readDb().clips.filter(c => !c.pinned && c.expiresAt && c.expiresAt <= now);
   if (!expired.length) return 0;
   const ids = new Set(expired.map(c => c.id));
-  mutateDb(db => { db.clips = db.clips.filter(c => !ids.has(c.id)); });
+  mutateDb(db => { db.clips = db.clips.filter(c => !ids.has(c.id)); }, []);
   return expired.length;
 }

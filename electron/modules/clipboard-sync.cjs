@@ -1,6 +1,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { cleanUrl } = require('../../server/clipboard.cjs');
 
 const RESERVED_WIN_NAMES = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
 const CLIP_STAGE_DIR_NAME = '.clip-stage';
@@ -30,69 +31,46 @@ function buildDropFilesBuffer(filePaths) {
   if (valid.length === 0) return null;
   const header = Buffer.alloc(20);
   header.writeUInt32LE(20, 0); // pFiles
-  header.writeInt32LE(0, 4);   // pt.x
-  header.writeInt32LE(0, 8);   // pt.y
-  header.writeUInt32LE(0, 12); // fNC
   header.writeUInt32LE(1, 16); // fWide = TRUE (UTF-16LE)
-  const parts = [header];
-  for (const p of valid) {
-    parts.push(Buffer.from(`${p}\0`, 'utf16le'));
-  }
-  parts.push(Buffer.from('\0', 'utf16le'));
-  return Buffer.concat(parts);
+  return Buffer.concat([header, Buffer.from(valid.join('\0') + '\0\0', 'utf16le')]);
 }
 
-function pruneStageDirs(stageRoot) {
+let stageSequence = 0;
+async function prepareNamedClipboardFile(srcPath, originalFileName, uploadsDir) {
+  if (!srcPath) return null;
+  const job = ++stageSequence;
+  const src = path.resolve(srcPath);
+  const name = sanitizeClipboardFileName(originalFileName || path.basename(src));
+  const root = path.join(uploadsDir ? path.resolve(uploadsDir) : path.dirname(src), CLIP_STAGE_DIR_NAME);
+  await fs.promises.mkdir(root, {recursive:true});
+  const slot = await fs.promises.mkdtemp(path.join(root, 'clip-'));
+  const target = path.join(slot, name);
   try {
-    if (!fs.existsSync(stageRoot)) return;
-    const now = Date.now();
-    const entries = fs
-      .readdirSync(stageRoot, { withFileTypes: true })
-      .filter((d) => d.isDirectory())
-      .map((d) => {
-        const full = path.join(stageRoot, d.name);
-        let mtime = 0;
-        try { mtime = fs.statSync(full).mtimeMs; } catch { mtime = 0; }
-        return { full, mtime };
-      })
-      .sort((a, b) => b.mtime - a.mtime);
-
-    for (let i = 0; i < entries.length; i++) {
-      const e = entries[i];
-      if (i >= CLIP_STAGE_MAX_DIRS || (e.mtime > 0 && now - e.mtime > CLIP_STAGE_MAX_AGE_MS)) {
-        try { fs.rmSync(e.full, { recursive: true, force: true }); } catch { /* ignore locked */ }
-      }
-    }
+    await fs.promises.link(src,target);
   } catch {
-    // ignore
+    await fs.promises.copyFile(src,target,fs.constants.COPYFILE_EXCL);
   }
+  if (job !== stageSequence) return target;
+  // Never prune the file being handed to Explorer, even with equal timestamps.
+  const dirs = await fs.promises.readdir(root, {withFileTypes:true});
+  const entries = await Promise.all(dirs.filter(d => d.isDirectory() && d.name !== path.basename(slot))
+    .map(async d => {
+      const file = path.join(root,d.name);
+      return { file, time: (await fs.promises.stat(file).catch(() => null))?.mtimeMs || 0 };
+    }));
+  entries.sort((a,b) => b.time - a.time);
+  for (const [i,entry] of entries.entries()) {
+    if (job !== stageSequence) break;
+    if (i >= CLIP_STAGE_MAX_DIRS-1 || Date.now()-entry.time > CLIP_STAGE_MAX_AGE_MS)
+      await fs.promises.rm(entry.file,{recursive:true,force:true}).catch(() => {});
+  }
+  return target;
 }
 
-function prepareNamedClipboardFile(srcPath, originalFileName, uploadsDir) {
-  if (!srcPath || !fs.existsSync(srcPath)) return null;
-  const resolvedSrc = path.resolve(srcPath);
-  const safeName = sanitizeClipboardFileName(originalFileName || path.basename(resolvedSrc), 'file');
-  const baseDir = uploadsDir ? path.resolve(uploadsDir) : path.dirname(resolvedSrc);
-  const stageRoot = path.join(baseDir, CLIP_STAGE_DIR_NAME);
-  fs.mkdirSync(stageRoot, { recursive: true });
-  const slotDir = path.join(stageRoot, `${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`);
-  fs.mkdirSync(slotDir, { recursive: true });
-  const targetPath = path.join(slotDir, safeName);
-  try {
-    fs.linkSync(resolvedSrc, targetPath);
-  } catch {
-    fs.copyFileSync(resolvedSrc, targetPath);
-  }
-  pruneStageDirs(stageRoot);
-  return targetPath;
-}
-
-let clipWin32Api = null;
-let clipWin32Attempted = false;
+let clipWin32Api;
 function getClipboardWin32() {
   if (process.platform !== 'win32') return null;
-  if (clipWin32Attempted) return clipWin32Api;
-  clipWin32Attempted = true;
+  if (clipWin32Api !== undefined) return clipWin32Api;
   try {
     const koffi = require('koffi');
     const kernel32 = koffi.load('kernel32.dll');
@@ -103,6 +81,8 @@ function getClipboardWin32() {
       GlobalUnlock: kernel32.func('bool __stdcall GlobalUnlock(void *hMem)'),
       GlobalFree: kernel32.func('void *__stdcall GlobalFree(void *hMem)'),
       RtlMoveMemory: kernel32.func('void __stdcall RtlMoveMemory(void *dst, const uint8_t *src, size_t len)'),
+      AddListener: user32.func('int __stdcall AddClipboardFormatListener(void *hwnd)'),
+      RemoveListener: user32.func('int __stdcall RemoveClipboardFormatListener(void *hwnd)'),
       OpenClipboard: user32.func('bool __stdcall OpenClipboard(void *hWndNewOwner)'),
       EmptyClipboard: user32.func('bool __stdcall EmptyClipboard()'),
       SetClipboardData: user32.func('void *__stdcall SetClipboardData(uint32_t uFormat, void *hMem)'),
@@ -114,8 +94,7 @@ function getClipboardWin32() {
   return clipWin32Api;
 }
 
-function writeFilePathsToClipboard(filePaths) {
-  const win32 = getClipboardWin32();
+async function writeFilePathsToClipboard(filePaths, owner, valid, win32 = getClipboardWin32()) {
   if (!win32) return false;
   const dropBuf = buildDropFilesBuffer(filePaths);
   if (!dropBuf) return false;
@@ -125,65 +104,26 @@ function writeFilePathsToClipboard(filePaths) {
   const hMem = win32.GlobalAlloc(GMEM_MOVEABLE_ZEROINIT, dropBuf.length);
   if (!hMem) return false;
 
-  const ptr = win32.GlobalLock(hMem);
-  if (!ptr) {
-    win32.GlobalFree(hMem);
-    return false;
-  }
-  try {
-    win32.RtlMoveMemory(ptr, dropBuf, dropBuf.length);
-  } catch {
-    win32.GlobalUnlock(hMem);
-    win32.GlobalFree(hMem);
-    return false;
-  }
-  win32.GlobalUnlock(hMem);
-
-  let opened = false;
-  for (let i = 0; i < 3; i++) {
-    if (win32.OpenClipboard(null)) {
-      opened = true;
-      break;
-    }
-    if (i < 2) {
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
-    }
-  }
-  if (!opened) {
-    win32.GlobalFree(hMem);
-    return false;
-  }
-
   let transferred = false;
   try {
-    win32.EmptyClipboard();
-    const res = win32.SetClipboardData(CF_HDROP, hMem);
-    if (res) {
-      transferred = true; // Ownership now belongs to Windows; never GlobalFree(hMem).
-    }
-  } finally {
-    win32.CloseClipboard();
-  }
-  if (!transferred) {
-    win32.GlobalFree(hMem);
-  }
-  return transferred;
-}
+    const ptr = win32.GlobalLock(hMem);
+    if (!ptr) return false;
+    try { win32.RtlMoveMemory(ptr, dropBuf, dropBuf.length); }
+    finally { win32.GlobalUnlock(hMem); }
 
-function computeBufferSampleSig(buf) {
-  if (!buf || !buf.length) return '';
-  const hash = crypto.createHash('sha1');
-  hash.update(String(buf.length));
-  const chunk = 4096;
-  if (buf.length <= chunk * 3) {
-    hash.update(buf);
-  } else {
-    hash.update(buf.subarray(0, chunk));
-    const mid = Math.floor(buf.length / 2 - chunk / 2);
-    hash.update(buf.subarray(mid, mid + chunk));
-    hash.update(buf.subarray(buf.length - chunk));
-  }
-  return hash.digest('hex');
+    for (let i = 0; i < 3 && valid(); i++) {
+      if (win32.OpenClipboard(owner)) {
+        try {
+          if (valid() && win32.EmptyClipboard())
+            transferred = !!win32.SetClipboardData(CF_HDROP, hMem);
+          return transferred;
+        } finally { win32.CloseClipboard(); }
+      }
+      if (i < 2) await new Promise(resolve => setTimeout(resolve, 20));
+    }
+  } catch { return transferred; }
+  finally { if (!transferred) win32.GlobalFree(hMem); }
+  return false;
 }
 
 function cleanClipText(raw) {
@@ -192,14 +132,7 @@ function cleanClipText(raw) {
   text = lines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
   if (/^https?:\/\/\S+$/i.test(text)) {
     try {
-      const u = new URL(text);
-      const dropKeys = [
-        'utm_source', 'utm_medium', 'utm_campaign', 'utm_term', 'utm_content',
-        'spm', 'spm_id_from', 'from', 'share_source', 'share_medium', 'share_plat',
-        'vd_source', 'buvid', 'fbclid', 'gclid',
-      ];
-      for (const k of dropKeys) u.searchParams.delete(k);
-      text = u.toString();
+      text = cleanUrl(text);
     } catch {
       // keep raw URL
     }
@@ -214,205 +147,215 @@ function windowsSequence() {
   } catch { return () => 0; }
 }
 
-function createClipboardSync({ clipboard, nativeImage, getServerHandle, isQuitting, getSequence = windowsSequence() }) {
-  let sequence = 0;
-  const readSequence = () => {
+function nativeHandle(win) {
+  const bytes = win.getNativeWindowHandle();
+  return bytes.length === 8 ? bytes.readBigUInt64LE() : BigInt(bytes.readUInt32LE());
+}
+// A tray-only instance needs an HWND, but no hidden renderer.
+function subscribeClipboard(app, BrowserWindow, notify, BaseWindow, api = getClipboardWin32()) {
+  if (!api) return;
+  const message = 0x031d;
+  let win, owned, timer;
+  function bind(candidate) {
+    if (candidate.isDestroyed() || !candidate.hookWindowMessage) return false;
+    try {
+      candidate.hookWindowMessage(message, notify);
+      if (api.AddListener(nativeHandle(candidate))) {
+        win = candidate;
+        win.once('closed', attach);
+        clearInterval(timer);
+        timer = null;
+        return true;
+      }
+    } catch { /* older runtime */ }
+    try { candidate.unhookWindowMessage(message); } catch {}
+    return false;
+  }
+  function attach() {
+    if (win && !win.isDestroyed()) return;
+    win = owned = null;
+    if (BrowserWindow.getAllWindows().some(bind)) return;
+    if (BaseWindow) {
+      try {
+        const candidate = new BaseWindow({show:false, focusable:false, skipTaskbar:true});
+        if (bind(candidate)) { owned = candidate; return; }
+        candidate.destroy();
+      } catch { /* sequence polling below */ }
+    }
+    timer ||= setInterval(notify, 900);
+  }
+  attach();
+  app.on('browser-window-created', attach);
+  function stop() {
+    app.removeListener('browser-window-created', attach);
+    clearInterval(timer);
+    if (!win || win.isDestroyed()) return;
+    win.removeListener('closed', attach);
+    try { api.RemoveListener(nativeHandle(win)); } catch {}
+    try { win.unhookWindowMessage(message); } catch {}
+    owned?.destroy();
+    win = owned = null;
+  }
+  stop.owner = () => win;
+  return stop;
+}
+
+function createClipboardSync({ clipboard, nativeImage, getServerHandle, isQuitting, subscribe, getWindow,
+  getSequence = windowsSequence() }) {
+  let sequence = 0, lastText = '', lastImage = '', generation = 0;
+  let unsubscribe, retry, retrySequence, attempts = 0, pending, reading = false, again = false;
+  function serial() {
     try { return getSequence() || 0; } catch { return 0; }
-  };
-  let timer = null;
-  let lastObservedText = '';
-  let lastObservedImgSig = '';
-  let enabled = true;
-
-  function readCurrentImageSig() {
-    try {
-      const formats = clipboard.availableFormats();
-      if (
-        !formats.some((f) => {
-          const lower = f.toLowerCase();
-          return (
-            lower.includes('image') ||
-            lower.includes('png') ||
-            lower.includes('bitmap') ||
-            lower.includes('dib')
-          );
-        })
-      ) {
-        return '';
-      }
-      let buf = clipboard.readBuffer('PNG');
-      if (!buf?.length) buf = clipboard.readBuffer('CF_DIB');
-      if (!buf?.length) {
-        const img = clipboard.readImage();
-        if (!img.isEmpty()) buf = img.toBitmap();
-      }
-      return computeBufferSampleSig(buf);
-    } catch {
-      return '';
-    }
   }
-
+  function signature() {
+    if (!clipboard.availableFormats().some(f => /image|png|bitmap|dib/i.test(f))) return '';
+    let buf = clipboard.readBuffer('PNG');
+    if (!buf?.length) buf = clipboard.readBuffer('CF_DIB');
+    if (!buf?.length) buf = clipboard.readImage().toBitmap();
+    return buf?.length ? crypto.createHash('sha256').update(buf).digest('hex') : '';
+  }
   function seedBaseline() {
+    sequence = serial();
+    lastText = lastImage = '';
+    if (sequence) return;
     try {
-      sequence = readSequence();
-      if (sequence) return;
-      const text = (clipboard.readText() || '').trim();
-      lastObservedText = text;
-      lastObservedImgSig = text ? '' : readCurrentImageSig();
-    } catch {
-      lastObservedText = '';
-      lastObservedImgSig = '';
-    }
+      lastText = clipboard.readText().trim();
+      if (!lastText) lastImage = signature();
+    } catch { /* transient lock */ }
   }
-
   function writeText(text) {
-    const val = String(text ?? '');
-    lastObservedText = val.trim();
-    lastObservedImgSig = '';
-    clipboard.writeText(val);
-    sequence = readSequence();
+    generation++;
+    const value = String(text ?? '');
+    clipboard.writeText(value);
+    lastText = value.trim();
+    lastImage = '';
+    sequence = serial();
   }
-
-  function writeImageFromPath(imgPath) {
-    if (!imgPath || !fs.existsSync(imgPath)) return false;
-    return writeImage(nativeImage.createFromPath(imgPath));
-  }
-
-  function writeImage(img) {
-    if (img.isEmpty()) return false;
-    lastObservedText = '';
-    clipboard.writeImage(img);
-    sequence = readSequence();
-    lastObservedImgSig = sequence ? '' : readCurrentImageSig();
+  function writeImage(image) {
+    if (!image || image.isEmpty()) return false;
+    generation++;
+    clipboard.writeImage(image);
+    seedBaseline();
     return true;
   }
-
-  function writeFileFromPath(srcPath, originalFileName, uploadsDir) {
-    if (!srcPath || !fs.existsSync(srcPath)) return false;
+  async function copyClip(clip, clean = false, shell) {
+    if (!clip) return false;
+    if (clip.kind === 'text') {
+      writeText(clean ? cleanClipText(clip.text) : clip.text);
+      return true;
+    }
+    if (!clip.storedName) return false;
+    const dir = getServerHandle().getUploadsDir();
+    const file = path.join(dir,path.basename(clip.storedName));
+    const ticket = ++generation, before = serial();
+    const valid = () => ticket === generation && !isQuitting() && serial() === before;
     try {
-      const stagedPath = prepareNamedClipboardFile(srcPath, originalFileName, uploadsDir);
-      if (!stagedPath) return false;
-      const ok = writeFilePathsToClipboard([stagedPath]);
-      if (ok) {
-        lastObservedText = '';
-        lastObservedImgSig = '';
-        sequence = readSequence();
+      if (clip.kind === 'image') {
+        const buf = await fs.promises.readFile(file);
+        return valid() && writeImage(nativeImage.createFromBuffer(buf));
       }
+      const staged = await prepareNamedClipboardFile(file,clip.fileName,dir);
+      const win = getWindow?.() || unsubscribe?.owner?.();
+      if (!win || win.isDestroyed() || !valid()) return false;
+      const ok = await writeFilePathsToClipboard([staged], nativeHandle(win), () => !win.isDestroyed() && valid());
+      if (ok) seedBaseline();
+      else if (valid()) shell?.showItemInFolder(file);
       return ok;
     } catch (err) {
-      console.warn('[clipboard-sync] writeFileFromPath failed:', err?.message || err);
+      console.warn('[clipboard-sync] write failed:', err.message);
       return false;
     }
   }
-
-  function ignoreNextText(text) {
-    if (typeof text === 'string') {
-      lastObservedText = text.trim();
+  async function read() {
+    pending = null;
+    if (!unsubscribe || isQuitting()) return;
+    if (reading) { again = true; return; }
+    const handle = getServerHandle();
+    const next = serial();
+    if (!handle || (next && sequence === next)) return;
+    if (retrySequence !== next) {
+      retrySequence = next;
+      attempts = 0;
+      clearTimeout(retry);
     }
-  }
-
-  function start(initialEnabled) {
-    stop();
-    enabled = initialEnabled !== false;
-    if (enabled) seedBaseline();
-    timer = setInterval(() => {
-      try {
-        const serverHandle = getServerHandle();
-        if (!enabled || isQuitting() || !serverHandle) return;
-        const next = readSequence();
-        if (next && next === sequence) return;
-        const text = (clipboard.readText() || '').trim();
-        if (next && !text) {
-          const image = clipboard.readImage();
-          if (image.isEmpty() && clipboard.availableFormats().some(f => /image|png|bitmap|dib/i.test(f))) return;
-          if (!image.isEmpty()) {
-            const png = image.toPNG();
-            if (png.length && png.length <= 15 * 1024 * 1024) serverHandle.ingestDesktopImage(png);
-          }
-          sequence = next;
-          lastObservedText = lastObservedImgSig = '';
-          return;
-        }
-        sequence = next;
-        if (text) {
-          if (text !== lastObservedText) {
-            lastObservedText = text;
-            lastObservedImgSig = '';
-            if (text.length <= 100_000) {
-              serverHandle.ingestDesktopText(text);
-            }
-          }
-          return;
-        }
-        lastObservedText = '';
-        const sig = readCurrentImageSig();
-        if (sig && sig !== lastObservedImgSig) {
-          lastObservedImgSig = sig;
-          const img = clipboard.readImage();
-          if (!img.isEmpty()) {
-            const png = img.toPNG();
-            if (png.length > 0 && png.length <= 15 * 1024 * 1024) {
-              serverHandle.ingestDesktopImage(png);
-            }
-          }
-        }
-      } catch {
-        // ignore transient clipboard lock errors from other apps
-      }
-    }, 900);
-  }
-
-  function stop() {
-    if (timer) {
-      clearInterval(timer);
-      timer = null;
-    }
-  }
-
-  function setEnabled(nextEnabled) {
-    const val = nextEnabled !== false;
-    if (val && !enabled) seedBaseline();
-    enabled = val;
-  }
-
-  function handleExternalClipAdded(clip, meta) {
-    const serverHandle = getServerHandle();
-    if (!enabled || isQuitting() || !serverHandle || !clip) return;
-    if (meta?.source === 'pc-auto' || meta?.isLocal) return;
+    const ticket = generation;
+    reading = true;
     try {
-      if (clip.kind === 'text' && clip.text) {
-        writeText(clip.text);
-      } else if (clip.kind === 'image' && clip.storedName) {
-        const imgPath = path.join(serverHandle.getUploadsDir(), path.basename(clip.storedName));
-        writeImageFromPath(imgPath);
-      } else if (clip.kind === 'file' && clip.storedName) {
-        const filePath = path.join(serverHandle.getUploadsDir(), path.basename(clip.storedName));
-        writeFileFromPath(filePath, clip.fileName, serverHandle.getUploadsDir());
+      const text = (clipboard.readText() || '').trim();
+      let sig = '';
+      if (next && next !== serial()) { again = true; return; }
+      if (text) {
+        if (text !== lastText && text.length <= 100000) await handle.ingestDesktopText(text);
+      } else if (clipboard.availableFormats().some(f => /image|png|bitmap|dib/i.test(f))) {
+        sig = next ? '' : signature();
+        if (next || sig !== lastImage) {
+          let png;
+          try { png = clipboard.readBuffer('PNG'); } catch { /* native image below */ }
+          if (!(png?.length >= 8) || png.readUInt32BE(0) !== 0x89504e47 || png.readUInt32BE(4) !== 0x0d0a1a0a) {
+            const img = clipboard.readImage();
+            if (img.isEmpty()) throw Error('pending image');
+            png = img.toPNG();
+          }
+          if (next && next !== serial()) { again = true; return; }
+          if (png.length && png.length <= 15 * 1024 * 1024) await handle.ingestDesktopImage(png);
+        }
+      } else if (next && !clipboard.availableFormats().length && attempts < 2) {
+        throw Error('pending clipboard');
       }
-    } catch (err) {
-      console.warn('[clipboard-sync] write failed:', err.message);
+      if (ticket !== generation) return;
+      sequence = next;
+      lastText = text;
+      lastImage = sig;
+      attempts = 0;
+    } catch {
+      if (unsubscribe && ticket === generation && attempts < 6) {
+        clearTimeout(retry);
+        retry = setTimeout(refresh, 40 * 2 ** attempts++);
+      }
+    } finally {
+      reading = false;
+      if (again) { again = false; refresh(); }
     }
   }
-
+  function refresh() {
+    if (!unsubscribe || pending) return;
+    pending = setImmediate(read);
+  }
+  function stop() {
+    generation++;
+    unsubscribe?.();
+    unsubscribe = null;
+    clearTimeout(retry);
+    attempts = 0;
+    clearImmediate(pending);
+    pending = null;
+    lastText = lastImage = '';
+  }
+  function setEnabled(value) {
+    if (value === false) {
+      if (unsubscribe) stop();
+      return;
+    }
+    if (unsubscribe) return;
+    unsubscribe = subscribe?.(refresh);
+    if (!unsubscribe) {
+      const timer = setInterval(read,900);
+      unsubscribe = () => clearInterval(timer);
+    }
+    seedBaseline();
+  }
   return {
-    start,
-    stop,
-    setEnabled,
-    seedBaseline,
-    ignoreNextText,
-    writeText,
-    writeImageFromPath,
-    writeImage,
-    writeFileFromPath,
-    handleExternalClipAdded,
+    start:setEnabled, stop, setEnabled, seedBaseline, refresh, copyClip, writeText, writeImage,
+    ignoreNextText(text) { if (typeof text === 'string') lastText = text.trim(); },
+    handleExternalClipAdded(clip, meta) {
+      if (unsubscribe && !isQuitting() && meta?.source !== 'pc-auto' && !meta?.isLocal)
+        return copyClip(clip);
+    },
     cleanClipText,
   };
 }
 
 module.exports = {
-  createClipboardSync,
-  cleanClipText,
-  sanitizeClipboardFileName,
-  buildDropFilesBuffer,
-  prepareNamedClipboardFile,
+  createClipboardSync, subscribeClipboard, cleanClipText, sanitizeClipboardFileName,
+  buildDropFilesBuffer, prepareNamedClipboardFile, writeFilePathsToClipboard,
 };

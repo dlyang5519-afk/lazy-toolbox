@@ -16,10 +16,7 @@ import android.provider.OpenableColumns;
 import android.webkit.MimeTypeMap;
 import androidx.core.content.FileProvider;
 import java.io.File;
-import java.io.FileInputStream;
 import java.io.FileOutputStream;
-import java.io.InputStream;
-import java.io.OutputStream;
 
 public final class GalleryAndFileHelper {
     private GalleryAndFileHelper() {}
@@ -94,20 +91,11 @@ public final class GalleryAndFileHelper {
             Uri itemUri = cr.insert(collection, values);
             if (itemUri == null) throw new IllegalStateException("相册写入失败");
 
-            try (InputStream in = new FileInputStream(srcFile);
-                 OutputStream out = cr.openOutputStream(itemUri)) {
-                if (out == null) throw new IllegalStateException("无法打开相册流");
-                byte[] buf = new byte[16 * 1024];
-                int len;
-                while ((len = in.read(buf)) != -1) {
-                    out.write(buf, 0, len);
-                }
-                out.flush();
-            }
-
-            ContentValues done = new ContentValues();
-            done.put(MediaStore.MediaColumns.IS_PENDING, 0);
-            cr.update(itemUri, done, null, null);
+            CacheFiles.publish(srcFile, () -> cr.openOutputStream(itemUri), () -> {
+                ContentValues done = new ContentValues();
+                done.put(MediaStore.MediaColumns.IS_PENDING, 0);
+                if (cr.update(itemUri, done, null, null) != 1) throw new IllegalStateException("相册写入失败");
+            }, () -> cr.delete(itemUri, null, null));
             return itemUri.toString();
         } else {
             File baseDir = Environment.getExternalStoragePublicDirectory(
@@ -115,16 +103,8 @@ public final class GalleryAndFileHelper {
             );
             File targetDir = new File(baseDir, "懒人工具箱");
             if (!targetDir.exists()) targetDir.mkdirs();
-            File dst = new File(targetDir, safeName);
-            try (InputStream in = new FileInputStream(srcFile);
-                 OutputStream out = new FileOutputStream(dst)) {
-                byte[] buf = new byte[16 * 1024];
-                int len;
-                while ((len = in.read(buf)) != -1) {
-                    out.write(buf, 0, len);
-                }
-                out.flush();
-            }
+            File dst = CacheFiles.reserve(targetDir, safeName);
+            CacheFiles.publish(srcFile, () -> new FileOutputStream(dst), () -> {}, dst::delete);
             MediaScannerConnection.scanFile(
                 ctx,
                 new String[]{dst.getAbsolutePath()},
@@ -135,9 +115,13 @@ public final class GalleryAndFileHelper {
         }
     }
 
-    public static void writeImageFileToClipboard(Context ctx, File imageFile) {
+    private static Uri fileUri(Context ctx, File file, String name) {
+        return FileProvider.getUriForFile(ctx, getAuthority(ctx), file, sanitizeFileName(name, file.getName()));
+    }
+
+    public static void writeImageFileToClipboard(Context ctx, File imageFile, String name) {
         if (imageFile == null || !imageFile.exists()) return;
-        Uri uri = FileProvider.getUriForFile(ctx, getAuthority(ctx), imageFile);
+        Uri uri = fileUri(ctx, imageFile, name);
         ClipboardManager cm = (ClipboardManager) ctx.getSystemService(Context.CLIPBOARD_SERVICE);
         if (cm != null) {
             ClipData clip = ClipData.newUri(ctx.getContentResolver(), "懒人工具箱图片", uri);
@@ -149,7 +133,7 @@ public final class GalleryAndFileHelper {
         String safeMime = guessMimeType(fileName, mimeType);
         if ("application/vnd.android.package-archive".equalsIgnoreCase(safeMime)) {
             try {
-                Uri uri = FileProvider.getUriForFile(ctx, getAuthority(ctx), file);
+                Uri uri = fileUri(ctx, file, fileName);
                 Intent intent = new Intent(Intent.ACTION_VIEW);
                 intent.setDataAndType(uri, safeMime);
                 intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
@@ -164,7 +148,7 @@ public final class GalleryAndFileHelper {
 
     public static void openFileWithSystem(Context ctx, File file, String fileName, String mimeType) {
         String safeMime = guessMimeType(fileName, mimeType);
-        Uri uri = FileProvider.getUriForFile(ctx, getAuthority(ctx), file);
+        Uri uri = fileUri(ctx, file, fileName);
         Intent intent = new Intent(Intent.ACTION_VIEW);
         intent.setDataAndType(uri, safeMime);
         intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
@@ -175,7 +159,7 @@ public final class GalleryAndFileHelper {
 
     public static void shareFileToApps(Context ctx, File file, String fileName, String mimeType) {
         String safeMime = guessMimeType(fileName, mimeType);
-        Uri uri = FileProvider.getUriForFile(ctx, getAuthority(ctx), file);
+        Uri uri = fileUri(ctx, file, fileName);
         Intent send = new Intent(Intent.ACTION_SEND);
         send.setType(safeMime);
         send.putExtra(Intent.EXTRA_STREAM, uri);

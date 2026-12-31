@@ -13,7 +13,9 @@ public final class LazyPrefs {
     private static final String KEY_BG_SYNC = "bg_sync_enabled";
     private static final String KEY_AUTO_SAVE_IMG = "auto_save_images";
     private static final String KEY_AUTO_SYNC_SCREENSHOTS = "auto_sync_screenshots";
-    private static final String KEY_LAST_SCREENSHOT_ID = "last_synced_screenshot_id";
+    private static final String SCREEN_SESSION = "screenshot_session";
+    private static final String SCREEN_SINCE = "screenshot_since";
+    private static final String SCREEN_SENT = "screenshot_sent";
     private static final String KEY_LAST_CLIP_ID = "last_synced_clip_id";
     private static final String KEY_LAST_SENT_SIG = "last_sent_sig";
     private static final String KEY_SAVED_GALLERY_IDS = "saved_gallery_ids";
@@ -33,9 +35,12 @@ public final class LazyPrefs {
 
     public static String normalizeOrigin(String raw) {
         if (raw == null) return "";
-        String trimmed = raw.trim().replaceAll("/+$", "");
-        if (trimmed.isEmpty()) return "";
-        if (trimmed.matches("(?i)^https?://.*")) return trimmed;
+        String trimmed = raw.trim();
+        int end = trimmed.length();
+        while (end > 0 && trimmed.charAt(end - 1) == '/') end--;
+        if (end == 0) return "";
+        trimmed = trimmed.substring(0, end);
+        if (trimmed.regionMatches(true, 0, "http://", 0, 7) || trimmed.regionMatches(true, 0, "https://", 0, 8)) return trimmed;
         return "http://" + trimmed;
     }
 
@@ -43,7 +48,7 @@ public final class LazyPrefs {
         return normalizeOrigin(prefs(ctx).getString(KEY_PC_ORIGIN, ""));
     }
 
-    public static void setPcOrigin(Context ctx, String origin) {
+    public static synchronized void setPcOrigin(Context ctx, String origin) {
         String next = normalizeOrigin(origin);
         if (!next.equals(getPcOrigin(ctx))) {
             prefs(ctx).edit().putString(KEY_PC_ORIGIN, next)
@@ -57,8 +62,8 @@ public final class LazyPrefs {
         return prefs(ctx).getBoolean(KEY_BG_SYNC, true);
     }
 
-    public static void setBgSyncEnabled(Context ctx, boolean enabled) {
-        prefs(ctx).edit().putBoolean(KEY_BG_SYNC, enabled).apply();
+    public static synchronized void setBgSyncEnabled(Context ctx, boolean enabled) {
+        setSwitch(ctx, KEY_BG_SYNC, enabled);
     }
 
     public static boolean isAutoSaveImages(Context ctx) {
@@ -73,16 +78,39 @@ public final class LazyPrefs {
         return prefs(ctx).getBoolean(KEY_AUTO_SYNC_SCREENSHOTS, false);
     }
 
-    public static void setAutoSyncScreenshots(Context ctx, boolean enabled) {
-        prefs(ctx).edit().putBoolean(KEY_AUTO_SYNC_SCREENSHOTS, enabled).apply();
+    public static synchronized void setAutoSyncScreenshots(Context ctx, boolean enabled) {
+        setSwitch(ctx, KEY_AUTO_SYNC_SCREENSHOTS, enabled);
     }
 
-    public static long getLastSyncedScreenshotId(Context ctx) {
-        return prefs(ctx).getLong(KEY_LAST_SCREENSHOT_ID, 0L);
+    private static void setSwitch(Context ctx, String key, boolean enabled) {
+        SharedPreferences.Editor edit = prefs(ctx).edit().putBoolean(key, enabled);
+        if (!enabled) edit.remove(SCREEN_SESSION).remove(SCREEN_SENT).remove(SCREEN_SINCE);
+        edit.apply();
     }
 
-    public static void setLastSyncedScreenshotId(Context ctx, long id) {
-        prefs(ctx).edit().putLong(KEY_LAST_SCREENSHOT_ID, id).apply();
+    static synchronized String watchScreenshots(Context ctx) {
+        if (!isBgSyncEnabled(ctx) || !isAutoSyncScreenshots(ctx)) return null;
+        SharedPreferences prefs = prefs(ctx);
+        String session = prefs.getString(SCREEN_SESSION, null);
+        if (session == null) {
+            session = java.util.UUID.randomUUID().toString();
+            prefs.edit().putString(SCREEN_SESSION, session)
+                .putLong(SCREEN_SINCE, System.currentTimeMillis() / 1000L).apply();
+        }
+        return session;
+    }
+
+    static synchronized ScreenshotBatch screenshots(Context ctx, String session) {
+        SharedPreferences prefs = prefs(ctx);
+        if (session == null || !session.equals(prefs.getString(SCREEN_SESSION, null))) return null;
+        return new ScreenshotBatch(session, prefs.getLong(SCREEN_SINCE, Long.MAX_VALUE),
+            prefs.getStringSet(SCREEN_SENT, java.util.Collections.emptySet()));
+    }
+
+    static synchronized void saveScreenshots(Context ctx, ScreenshotBatch batch) {
+        SharedPreferences prefs = prefs(ctx);
+        if (!batch.session.equals(prefs.getString(SCREEN_SESSION, null))) return;
+        prefs.edit().putLong(SCREEN_SINCE, batch.since).putStringSet(SCREEN_SENT, new HashSet<>(batch.sent)).apply();
     }
 
     public static String getLastSyncedClipId(Context ctx) {
@@ -91,6 +119,14 @@ public final class LazyPrefs {
 
     public static void setLastSyncedClipId(Context ctx, String id) {
         prefs(ctx).edit().putString(KEY_LAST_CLIP_ID, id == null ? "" : id).apply();
+    }
+
+    static boolean skipImagePush(String own, String authority, String path, String sig, String previous) {
+        return sig.equals(previous) || (own.equals(authority) && path != null && path.startsWith("/cache/clip_sync/"));
+    }
+
+    static String textSignature(String text) {
+        return "t:" + java.util.UUID.nameUUIDFromBytes(text.trim().getBytes(java.nio.charset.StandardCharsets.UTF_8));
     }
 
     public static String getLastSentSignature(Context ctx) {
@@ -235,6 +271,15 @@ public final class LazyPrefs {
         return out;
     }
 
+    interface Receipt { String at(int index); }
+
+    static void mergeReceipts(Set<String> ids, int count, Receipt previous) {
+        for (int i = 0; i < count; i++) {
+            String id = previous.at(i);
+            if (!id.isEmpty()) ids.add(id);
+        }
+    }
+
     static synchronized boolean install(Context ctx, JSONArray reminders, JSONObject water,
         JSONArray included, JSONArray webPending, long revision, boolean fromServer) {
         SharedPreferences prefs = prefs(ctx);
@@ -259,24 +304,11 @@ public final class LazyPrefs {
         if (fromServer) {
             try {
                 JSONArray existing = new JSONArray(prefs.getString(KEY_SERVER_ACKED_IDS, "[]"));
-                java.util.LinkedHashSet<String> merged = new java.util.LinkedHashSet<>();
-                for (int i = 0; i < existing.length(); i++) {
-                    String s = existing.optString(i);
-                    if (!s.isEmpty()) merged.add(s);
-                }
-                for (int i = 0; i < included.length(); i++) {
-                    String s = included.optString(i);
-                    if (!s.isEmpty()) merged.add(s);
-                }
-                JSONArray capped = new JSONArray();
-                int skip = Math.max(0, merged.size() - 200);
-                int idx = 0;
-                for (String s : merged) {
-                    if (idx++ >= skip) capped.put(s);
-                }
-                edit.putString(KEY_SERVER_ACKED_IDS, capped.toString());
+                // The WebView may still hold every gesture from a multi-batch upload.
+                mergeReceipts(ids, existing.length(), existing::optString);
+                edit.putString(KEY_SERVER_ACKED_IDS, new JSONArray(ids).toString());
             } catch (Exception ignored) {
-                edit.putString(KEY_SERVER_ACKED_IDS, "[]");
+                return false;
             }
         } else {
             edit.putString(KEY_SERVER_ACKED_IDS, "[]");

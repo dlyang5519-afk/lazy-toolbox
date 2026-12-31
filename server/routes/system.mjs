@@ -65,9 +65,9 @@ export function registerSystemRoutes(app, ctx) {
   const { options } = ctx;
 
   if (options.takeDrop) {
-    app.get('/api/desktop/drop', (req, res) => {
+    app.get('/api/desktop/drop', async (req, res) => {
       if (!ctx.isLocalRequest(req)) return res.sendStatus(403);
-      const file = options.takeDrop(req.get('X-Drop-Ticket'));
+      const file = await options.takeDrop(req.get('X-Drop-Ticket'));
       if (!file) return res.sendStatus(404);
       res.setHeader('Content-Type', 'application/octet-stream');
       res.setHeader('Content-Disposition', 'attachment');
@@ -104,11 +104,12 @@ export function registerSystemRoutes(app, ctx) {
 
   app.get('/api/bootstrap', async (req, res) => {
     cleanupExpiredClips();
-    const db = readDb();
     const network = await getNetworkSnapshot(ctx.PORT, req.query.ip);
+    const db = readDb();
     const software = getCachedReleasesSnapshot(db.software);
     res.json({
       ...snapshot(db),
+      eventVersion: ctx.eventVersion(),
       clips: db.clips,
       software,
       settings: db.settings,

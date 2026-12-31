@@ -11,29 +11,38 @@ function clampDimmerLevel(value) {
 }
 
 function createDimmerManager({ BrowserWindow, screen, electronDir, onChanged }) {
-  let enabled = false;
-  let level = DEFAULT_DIMMER_LEVEL;
-  let windows = [];
-  let listenersAttached = false;
+  const events = ['display-added', 'display-removed', 'display-metrics-changed'];
+  const windows = new Map();
+  let enabled = false, level = DEFAULT_DIMMER_LEVEL, pending;
+  const getState = () => ({ enabled, level });
 
-  function applyMaskLevel(win) {
-    if (!win || win.isDestroyed()) return;
-    const alpha = (level / 100).toFixed(3);
-    win.webContents
-      .executeJavaScript(
-        `(() => { const m = document.getElementById('mask'); if (m) m.style.backgroundColor = 'rgba(18, 11, 4, ${alpha})'; })();`,
-        true
-      )
-      .catch(() => {});
+  function close(key) {
+    const win = windows.get(key);
+    windows.delete(key);
+    if (win && !win.isDestroyed()) {
+      try { win.destroy(); }
+      catch { try { win.hide(); } catch { /* already closing */ } }
+    }
   }
 
-  function createOverlayForDisplay(display) {
-    const { x, y, width, height } = display.bounds;
+  function destroy() {
+    enabled = false;
+    clearTimeout(pending);
+    for (const event of events) screen?.removeListener(event, schedule);
+    for (const key of windows.keys()) close(key);
+  }
+
+  async function applyMaskLevel(win) {
+    const alpha = (level / 100).toFixed(3);
+    await win.webContents.executeJavaScript(
+      `(() => { const m = document.getElementById('mask'); if (m) m.style.backgroundColor = 'rgba(18, 11, 4, ${alpha})'; })();`,
+      true
+    );
+  }
+
+  function createOverlay(key, bounds) {
     const win = new BrowserWindow({
-      x,
-      y,
-      width,
-      height,
+      ...bounds,
       frame: false,
       transparent: true,
       resizable: false,
@@ -46,119 +55,67 @@ function createDimmerManager({ BrowserWindow, screen, electronDir, onChanged }) 
       hasShadow: false,
       enableLargerThanScreen: true,
       show: false,
-      webPreferences: {
-        contextIsolation: true,
-        nodeIntegration: false,
-        spellcheck: false,
-      },
+      webPreferences: { contextIsolation: true, nodeIntegration: false, spellcheck: false },
     });
+    windows.set(key, win);
+    const current = () => windows.get(key) === win;
+    const fail = () => { if (current()) setEnabled(false); };
+    win.once('closed', fail);
+    win.once('unresponsive', fail);
+    win.webContents.once('render-process-gone', fail);
     win.setIgnoreMouseEvents(true);
     win.setAlwaysOnTop(true, 'pop-up-menu');
-    win.loadFile(path.join(electronDir, 'dimmer.html'));
-    win.webContents.once('did-finish-load', () => {
-      applyMaskLevel(win);
-      if (enabled && !win.isDestroyed()) {
-        win.showInactive();
-      }
-    });
-    return win;
+    win.loadFile(path.join(electronDir, 'dimmer.html')).then(async () => {
+      if (!current()) return;
+      await applyMaskLevel(win);
+      if (current() && !win.isDestroyed()) win.showInactive();
+    }).catch(fail);
   }
 
-  function closeAllWindows() {
-    const list = windows;
-    windows = [];
-    for (const win of list) {
-      try {
-        if (win && !win.isDestroyed()) win.destroy();
-      } catch {
-        // ignore
-      }
-    }
-  }
-
-  function rebuildWindows() {
-    closeAllWindows();
-    if (!enabled) return;
-    let displays = [];
+  function reconcile() {
     try {
-      displays = screen.getAllDisplays();
+      const displays = new Map(screen.getAllDisplays().map(({id, bounds, scaleFactor}) =>
+        [JSON.stringify([id, bounds, scaleFactor]), bounds]));
+      for (const key of windows.keys()) if (!displays.has(key)) close(key);
+      for (const [key, bounds] of displays) if (!windows.has(key)) createOverlay(key, bounds);
     } catch {
-      displays = [];
-    }
-    for (const display of displays) {
-      try {
-        windows.push(createOverlayForDisplay(display));
-      } catch {
-        // ignore
-      }
+      // Prefer no mask to an overlay we can't update or dismiss.
+      destroy();
     }
   }
 
-  const handleDisplayChange = () => {
-    if (enabled) rebuildWindows();
-  };
-
-  function attachListeners() {
-    if (listenersAttached || !screen) return;
-    listenersAttached = true;
-    screen.on('display-added', handleDisplayChange);
-    screen.on('display-removed', handleDisplayChange);
-    screen.on('display-metrics-changed', handleDisplayChange);
-  }
-
-  function detachListeners() {
-    if (!listenersAttached || !screen) return;
-    listenersAttached = false;
-    screen.removeListener('display-added', handleDisplayChange);
-    screen.removeListener('display-removed', handleDisplayChange);
-    screen.removeListener('display-metrics-changed', handleDisplayChange);
+  function schedule() {
+    clearTimeout(pending);
+    pending = setTimeout(() => {
+      if (!enabled) return;
+      reconcile();
+      if (!enabled) onChanged?.(getState());
+    }, 60);
   }
 
   function setEnabled(next) {
-    const val = Boolean(next);
-    if (val === enabled) return getState();
-    enabled = val;
-    if (enabled) {
-      attachListeners();
-      rebuildWindows();
-    } else {
-      closeAllWindows();
-      detachListeners();
-    }
+    if (!!next === enabled) return getState();
+    if (next) {
+      enabled = true;
+      for (const event of events) screen?.on(event, schedule);
+      reconcile();
+    } else destroy();
     onChanged?.(getState());
     return getState();
-  }
-
-  function toggle() {
-    return setEnabled(!enabled);
   }
 
   function setLevel(percent) {
-    level = clampDimmerLevel(percent);
-    if (enabled) {
-      for (const win of windows) applyMaskLevel(win);
-    }
+    const next = clampDimmerLevel(percent);
+    if (next === level) return getState();
+    level = next;
+    for (const [key, win] of windows) applyMaskLevel(win).catch(() => {
+      if (windows.get(key) === win) setEnabled(false);
+    });
     onChanged?.(getState());
     return getState();
   }
 
-  function getState() {
-    return { enabled, level };
-  }
-
-  function destroy() {
-    enabled = false;
-    closeAllWindows();
-    detachListeners();
-  }
-
-  return {
-    getState,
-    toggle,
-    setEnabled,
-    setLevel,
-    destroy,
-  };
+  return { getState, toggle: () => setEnabled(!enabled), setEnabled, setLevel, destroy };
 }
 
 module.exports = {

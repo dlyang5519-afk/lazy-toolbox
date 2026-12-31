@@ -1,5 +1,7 @@
-const fs = require('node:fs');
+const fs = require('node:fs/promises');
+const { randomUUID } = require('node:crypto');
 const path = require('node:path');
+const { dragIcon } = require('./drag-icon.cjs');
 
 const COLLAPSED_W = 14;
 const COLLAPSED_H = 100;
@@ -39,64 +41,83 @@ function createDockManager({
   let shelfItems = [];
   let lastExternalWindow = null;
 
-  function loadShelf() {
-    if (!shelfStorePath || !fs.existsSync(shelfStorePath)) {
-      shelfItems = [];
-      return;
-    }
-    try {
-      const parsed = JSON.parse(fs.readFileSync(shelfStorePath, 'utf8'));
-      if (Array.isArray(parsed)) {
-        shelfItems = parsed
-          .filter((it) => it && typeof it.path === 'string' && fs.existsSync(it.path))
-          .slice(0, MAX_SHELF_ITEMS);
-      }
-    } catch {
-      shelfItems = [];
-    }
-  }
-
-  function saveShelf() {
+  // A disconnected share is still a valid shelf entry. Probe paths only on use.
+  let unreadable = false;
+  const loaded = (async () => {
     if (!shelfStorePath) return;
     try {
-      fs.mkdirSync(path.dirname(shelfStorePath), { recursive: true });
-      fs.writeFileSync(shelfStorePath, JSON.stringify(shelfItems, null, 2), 'utf8');
-    } catch {
-      // ignore
+      const parsed = JSON.parse(await fs.readFile(shelfStorePath, 'utf8'));
+      if (!Array.isArray(parsed)) throw Error('shelf.json');
+      shelfItems = parsed.filter(it => typeof it?.path === 'string' && path.isAbsolute(it.path))
+        .slice(0, MAX_SHELF_ITEMS);
+    } catch (err) {
+      unreadable = err.code !== 'ENOENT';
     }
+  })();
+  let shelfQueue = loaded;
+
+  function mutateShelf(edit) {
+    shelfQueue = shelfQueue.then(async () => {
+      if (unreadable) return { ok: false, added: 0 };
+      const next = await edit(shelfItems);
+      const added = Math.max(0, next.length - shelfItems.length);
+      if (next !== shelfItems) {
+        if (shelfStorePath) {
+          const tmp = shelfStorePath + '.' + randomUUID() + '.tmp';
+          await fs.mkdir(dataDir, { recursive: true });
+          try {
+            await fs.writeFile(tmp, JSON.stringify(next), { flag: 'wx', flush: true });
+            await fs.rename(tmp, shelfStorePath);
+          } catch (err) {
+            if (err.code !== 'EEXIST') await fs.unlink(tmp).catch(() => {});
+            throw err;
+          }
+        }
+        shelfItems = next;
+        pushState();
+      }
+      return { ok: true, added, total: shelfItems.length };
+    }).catch(() => ({ ok: false, added: 0, total: shelfItems.length }));
+    return shelfQueue;
+  }
+
+  function absolutePaths(paths) {
+    return Array.isArray(paths) ? paths.filter(p => typeof p === 'string' && path.isAbsolute(p)) : [];
   }
 
   function addShelfPaths(paths) {
-    const valid = Array.isArray(paths)
-      ? paths.filter((p) => typeof p === 'string' && p && fs.existsSync(p))
-      : [];
-    let added = 0;
-    const existing = new Set(shelfItems.map((it) => it.path));
-    for (const p of valid) {
-      if (existing.has(p)) continue;
-      if (shelfItems.length >= MAX_SHELF_ITEMS) break;
-      let isDir = false;
-      let size = 0;
-      try {
-        const st = fs.statSync(p);
-        isDir = st.isDirectory();
-        size = isDir ? 0 : st.size;
-      } catch {
-        continue;
+    return mutateShelf(async current => {
+      const next = [...current], existing = new Set(current.map(it => it.path));
+      for (const p of absolutePaths(paths)) {
+        if (next.length >= MAX_SHELF_ITEMS) break;
+        if (existing.has(p)) continue;
+        const st = await fs.stat(p).catch(() => null);
+        if (!st || (!st.isFile() && !st.isDirectory())) continue;
+        next.unshift({
+          id: 'sh_' + randomUUID(), path: p, name: path.basename(p) || p,
+          isDir: st.isDirectory(), size: st.isDirectory() ? 0 : st.size, addedAt: Date.now(),
+        });
+        existing.add(p);
       }
-      shelfItems.unshift({
-        id: `sh_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
-        path: p,
-        name: path.basename(p) || p,
-        isDir,
-        size,
-        addedAt: Date.now(),
-      });
-      existing.add(p);
-      added += 1;
+      return next.length === current.length ? current : next;
+    });
+  }
+
+  async function existingPaths(paths) {
+    const list = await Promise.all(paths.map(p => fs.access(p).then(() => p, () => null)));
+    return list.filter(Boolean);
+  }
+
+  async function sendFiles(paths, source) {
+    const server = getServerHandle();
+    let count = 0;
+    for (const p of paths) {
+      try {
+        if (await server.saveLocalFileClip(p, { source })) count++;
+      } catch { /* A locked item must not suppress later files. */ }
     }
-    if (added > 0) saveShelf();
-    return added;
+    if (count) pushState();
+    return { ok: count > 0, count };
   }
 
   function captureForegroundWindow() {
@@ -104,7 +125,7 @@ function createDockManager({
       const fg = windowManager?.getForegroundWindowInfo?.();
       if (fg && !fg.isSelf && !fg.isDesktop && fg.hwnd) {
         lastExternalWindow = {
-          hwnd: fg.hwnd,
+          hwnd: fg.controlId || fg.hwnd,
           title: fg.title || '当前窗口',
           isTopmost: Boolean(fg.isTopmost),
           isClickThrough: Boolean(fg.isClickThrough),
@@ -116,8 +137,6 @@ function createDockManager({
     }
   }
 
-  loadShelf();
-
   let dockWindow = null;
   let ready = false;
   let config = mergeDockConfig(DEFAULT_DOCK);
@@ -126,7 +145,6 @@ function createDockManager({
   let pinned = false;
   let hiddenByFullscreen = false;
   let isDraggingPos = false;
-  let isDraggingOut = false;
   let dragStartCursorY = 0;
   let dragStartRatio = 0.42;
   let dragDisplay = null;
@@ -137,7 +155,7 @@ function createDockManager({
   let outsideSince = 0;
   let collapseAnimTimer = null;
   let fullscreenTimer = null;
-  let dragOutResetTimer = null;
+  let dragOutResetTimer = null, routeTimer;
   let started = false;
 
   function getActiveDisplay() {
@@ -182,10 +200,11 @@ function createDockManager({
     }
   }
 
-  function buildStatePayload() {
+  async function buildStatePayload() {
     captureForegroundWindow();
     const serverHandle = getServerHandle();
-    const snap = serverHandle?.getDockSnapshot?.() || {
+    await loaded;
+    const snap = await serverHandle?.getDockSnapshot?.() || {
       clips: [],
       waterToday: 0,
       waterGoal: 8,
@@ -210,13 +229,22 @@ function createDockManager({
     };
   }
 
-  function pushState() {
-    if (!dockWindow || dockWindow.isDestroyed() || !ready) return;
+  let pendingState = false, dirty = false, clipTimer;
+  async function pushState() {
+    if (!started || !ready || !config.enabled || hiddenByFullscreen || isQuitting()) return;
+    if (pendingState) { dirty = true; return; }
+    pendingState = true;
     try {
-      dockWindow.webContents.send('dock:state', buildStatePayload());
-    } catch {
-      // ignore
-    }
+      do {
+        dirty = false;
+        const win = dockWindow;
+        const payload = await buildStatePayload();
+        if (started && ready && !hiddenByFullscreen && win === dockWindow && !win.isDestroyed()) {
+          win.webContents.send('dock:state', payload);
+        }
+      } while (dirty && started && ready && config.enabled && !hiddenByFullscreen);
+    } catch { /* window or local service closed */ }
+    finally { pendingState = false; }
   }
 
   function pushMode() {
@@ -243,12 +271,13 @@ function createDockManager({
 
   function startLeaveWatcher() {
     stopLeaveWatcher();
+    if (pinned || !started || mode === 'collapsed') return;
     leaveTimer = setInterval(() => {
       if (!dockWindow || dockWindow.isDestroyed() || mode === 'collapsed') {
         stopLeaveWatcher();
         return;
       }
-      if (pinned || isDraggingPos || isDraggingOut) {
+      if (pinned || isDraggingPos || dragOutResetTimer) {
         outsideSince = 0;
         return;
       }
@@ -275,7 +304,7 @@ function createDockManager({
   function ensureWindow() {
     if (dockWindow && !dockWindow.isDestroyed()) return dockWindow;
     ready = false;
-    dockWindow = new BrowserWindow({
+    const win = dockWindow = new BrowserWindow({
       width: COLLAPSED_W,
       height: COLLAPSED_H,
       frame: false,
@@ -298,13 +327,20 @@ function createDockManager({
       },
     });
     dockWindow.setAlwaysOnTop(true, 'screen-saver');
-    dockWindow.loadFile(path.join(electronDir, 'dock.html'));
-    dockWindow.webContents.once('did-finish-load', () => {
+    win.loadFile(path.join(electronDir, 'dock.html')).catch(() => {
+      if (!win.isDestroyed()) win.destroy();
+    });
+    win.webContents.once('did-finish-load', () => {
+      if (win !== dockWindow || !started || win.isDestroyed()) return;
       ready = true;
       pushState();
       pushMode();
     });
-    dockWindow.on('closed', () => {
+    win.on('closed', () => {
+      if (win !== dockWindow) return;
+      endDrag();
+      isDraggingPos = false;
+      dragDisplay = null;
       dockWindow = null;
       ready = false;
       stopLeaveWatcher();
@@ -323,7 +359,8 @@ function createDockManager({
   }
 
   function expand(opts = {}) {
-    if (!config.enabled || hiddenByFullscreen) return false;
+    if (!started || !config.enabled || hiddenByFullscreen) return false;
+    clearTimeout(routeTimer);
     if (collapseAnimTimer) {
       clearTimeout(collapseAnimTimer);
       collapseAnimTimer = null;
@@ -375,83 +412,100 @@ function createDockManager({
 
   function startFullscreenWatcher() {
     stopFullscreenWatcher();
-    fullscreenTimer = setInterval(() => {
-      if (!started || isQuitting() || !config.enabled || !config.hideInFullscreen) {
-        if (hiddenByFullscreen) {
-          hiddenByFullscreen = false;
-          showSafely();
-        }
-        return;
-      }
-      if (isDraggingPos || isDraggingOut) return;
-      const fsActive = Boolean(windowManager?.isFullscreenAppActive?.());
-      if (fsActive && !hiddenByFullscreen) {
-        hiddenByFullscreen = true;
+    const watch = started && config.enabled && config.hideInFullscreen;
+    function check() {
+      if (isQuitting() || isDraggingPos || dragOutResetTimer) return;
+      const next = !!(watch && windowManager?.isFullscreenAppActive?.());
+      if (next === hiddenByFullscreen) return;
+      hiddenByFullscreen = next;
+      if (next) {
         collapse(true);
-        if (dockWindow && !dockWindow.isDestroyed() && dockWindow.isVisible()) {
-          dockWindow.hide();
-        }
-      } else if (!fsActive && hiddenByFullscreen) {
-        hiddenByFullscreen = false;
+        dockWindow?.hide();
+      } else if (started && config.enabled) {
         showSafely();
+        pushState();
       }
-    }, 1500);
+    }
+    check();
+    if (watch) fullscreenTimer = setInterval(check, 1500);
   }
 
   function applySettings(settings) {
-    const prevEdge = config.edge;
-    const prevEnabled = config.enabled;
+    const prev = config;
     config = mergeDockConfig(settings?.dock, config);
+    if (!started || isQuitting()) return;
+    if (isDraggingPos) {
+      config.edge = prev.edge;
+      config.yRatio = prev.yRatio;
+    }
+    const enabledChanged = prev.enabled !== config.enabled;
     if (!config.enabled) {
       collapse(true);
       stopFullscreenWatcher();
-      if (dockWindow && !dockWindow.isDestroyed() && dockWindow.isVisible()) {
-        dockWindow.hide();
-      }
-    } else if (started) {
-      hiddenByFullscreen = false;
-      startFullscreenWatcher();
-      showSafely();
+      endDrag();
+      clearTimeout(clipTimer);
+      hiddenByFullscreen = isDraggingPos = false;
+      dragDisplay = null;
+      if (dockWindow && !dockWindow.isDestroyed()) dockWindow.destroy();
+    } else {
+      if (enabledChanged || prev.hideInFullscreen !== config.hideInFullscreen) startFullscreenWatcher();
+      if (enabledChanged || !dockWindow) showSafely();
+      if (prev.edge !== config.edge || prev.yRatio !== config.yRatio) applyBounds();
+      if (prev.edge !== config.edge) pushMode();
+      pushState();
     }
-    if (prevEdge !== config.edge || prevEnabled !== config.enabled) {
-      applyBounds();
-      pushMode();
-      onStatusChanged?.();
-    }
-    pushState();
+    if (enabledChanged) onStatusChanged?.();
   }
 
   function refresh(meta = {}) {
+    if (!started || isQuitting()) return;
     if (meta && meta.newClipAt) {
       lastNewClipAt = Number(meta.newClipAt) || Date.now();
-      setTimeout(() => {
-        if (lastNewClipAt && Date.now() - lastNewClipAt >= 59_000) {
-          pushState();
-        }
-      }, 61_000);
+      clearTimeout(clipTimer);
+      if (config.enabled) clipTimer = setTimeout(pushState, 61_000);
     }
     pushState();
   }
 
-  function toggleEnabled() {
-    const serverHandle = getServerHandle();
-    const nextEnabled = !config.enabled;
-    if (serverHandle?.updateSettings) {
-      serverHandle.updateSettings({ dock: { ...config, enabled: nextEnabled } });
-    } else {
-      applySettings({ dock: { ...config, enabled: nextEnabled } });
-    }
-    return config.enabled;
+  let updates = Promise.resolve();
+  function updateConfig(patch) {
+    updates = updates.then(async () => {
+      const dock = patch ?? { enabled: !config.enabled };
+      const server = getServerHandle();
+      if (server?.updateSettings) await server.updateSettings({ dock });
+      else applySettings({ dock });
+      return config;
+    }).catch(() => {
+      onStatusChanged?.();
+      return config;
+    });
+    return updates;
   }
 
-  async function resolveDragIcon(filePath) {
+  async function toggleEnabled() {
+    if (!started || isQuitting()) return config.enabled;
+    return (await updateConfig()).enabled;
+  }
+
+  function endDrag() {
+    clearTimeout(dragOutResetTimer);
+    dragOutResetTimer = null;
+  }
+
+  async function dragOut({ sender }, read) {
+    endDrag();
+    const ticket = dragOutResetTimer = setTimeout(endDrag, 1500);
     try {
-      const icon = await app.getFileIcon(filePath, { size: 'normal' });
-      if (icon && !icon.isEmpty()) return icon;
-    } catch {
-      // ignore
-    }
-    return nativeImage.createEmpty();
+      const { paths, image } = await read();
+      const files = await existingPaths(paths);
+      if (files.length && ticket === dragOutResetTimer) {
+        const icon = await dragIcon(app, nativeImage, files[0], image) || nativeImage.createEmpty();
+        if (ticket !== dragOutResetTimer || sender !== dockWindow?.webContents || isQuitting()) return;
+        sender.startDrag({ file: files[0], files, icon });
+        return;
+      }
+    } catch { /* Gesture cancelled or file removed. */ }
+    if (ticket === dragOutResetTimer) endDrag();
   }
 
   const handleThemeUpdated = () => pushState();
@@ -465,23 +519,24 @@ function createDockManager({
     nativeTheme.on('updated', handleThemeUpdated);
     screen.on('display-metrics-changed', handleDisplayMetricsChanged);
     if (config.enabled) {
-      showSafely();
       startFullscreenWatcher();
+      showSafely();
     }
   }
 
   function stop() {
     started = false;
+    clearTimeout(clipTimer);
     stopLeaveWatcher();
     stopFullscreenWatcher();
     if (collapseAnimTimer) {
       clearTimeout(collapseAnimTimer);
       collapseAnimTimer = null;
     }
-    if (dragOutResetTimer) {
-      clearTimeout(dragOutResetTimer);
-      dragOutResetTimer = null;
-    }
+    endDrag();
+    clearTimeout(routeTimer);
+    isDraggingPos = false;
+    dragDisplay = null;
     nativeTheme.removeListener('updated', handleThemeUpdated);
     screen.removeListener('display-metrics-changed', handleDisplayMetricsChanged);
   }
@@ -494,103 +549,72 @@ function createDockManager({
     }
   }
 
+  const running = new Set();
+  function drain() {
+    stop();
+    return Promise.allSettled([updates, shelfQueue, ...running]);
+  }
+
   function registerIpc() {
-    ipcMain.handle('dock:get-state', () => buildStatePayload());
-    ipcMain.handle('dock:expand', (_e, opts) => expand(opts || {}));
-    ipcMain.handle('dock:collapse', (_e, opts) => collapse(Boolean(opts?.force)));
-    ipcMain.on('dock:set-height', (_e, h) => {
+    const trusted = e => started && !isQuitting() && !!dockWindow && e.sender === dockWindow.webContents;
+    const on = (channel, fn) => ipcMain.on(channel, (e, ...args) => trusted(e) && fn(e, ...args));
+    function handle(channel, fn) {
+      ipcMain.handle(channel, async (e, ...args) => {
+        if (!trusted(e)) return { ok: false };
+        const task = fn(e, ...args);
+        if (!task?.then) return task;
+        running.add(task);
+        try { return await task; }
+        finally { running.delete(task); }
+      });
+    }
+
+    handle('dock:get-state', () => buildStatePayload());
+    handle('dock:expand', (_e, opts) => expand(opts || {}));
+    handle('dock:collapse', (_e, opts) => collapse(Boolean(opts?.force)));
+    on('dock:set-height', (_e, h) => {
       const nextH = Math.min(MAX_H, Math.max(MIN_H, Math.round(Number(h) || 320)));
       if (Math.abs(nextH - panelHeight) < 3) return;
       panelHeight = nextH;
       if (mode === 'panel') applyBounds();
     });
-    ipcMain.on('dock:set-pinned', (_e, p) => {
+    on('dock:set-pinned', (_e, p) => {
       pinned = Boolean(p);
+      if (mode !== 'collapsed') startLeaveWatcher();
       pushMode();
       pushState();
     });
-    ipcMain.handle('dock:update-config', (_e, patch) => {
-      const serverHandle = getServerHandle();
-      const merged = mergeDockConfig(
-        {
-          ...config,
-          ...(patch || {}),
-          widgets: { ...config.widgets, ...(patch?.widgets || {}) },
-        },
-        config
-      );
-      if (serverHandle?.updateSettings) {
-        serverHandle.updateSettings({ dock: merged });
-      } else {
-        applySettings({ dock: merged });
-      }
-      return config;
+    handle('dock:update-config', (_e, patch) => updateConfig(patch || {}));
+    handle('dock:copy-clip', async (_e, id) => {
+      const clip = id && await getServerHandle()?.getClip(id);
+      return { ok: await clipboardSync.copyClip(clip, false, shell), kind: clip?.kind };
     });
-    ipcMain.handle('dock:copy-clip', (_e, id) => {
-      const serverHandle = getServerHandle();
-      if (!serverHandle || !id) return { ok: false };
-      const clip = serverHandle.getClips().find((c) => c.id === id);
-      if (!clip) return { ok: false };
-      if (clip.kind === 'text') {
-        clipboardSync.writeText(clip.text);
-      } else if (clip.kind === 'image' && clip.storedName) {
-        const imgPath = path.join(serverHandle.getUploadsDir(), path.basename(clip.storedName));
-        clipboardSync.writeImageFromPath(imgPath);
-      } else if (clip.kind === 'file' && clip.storedName) {
-        const filePath = path.join(serverHandle.getUploadsDir(), path.basename(clip.storedName));
-        if (fs.existsSync(filePath)) {
-          const copied = clipboardSync.writeFileFromPath?.(filePath, clip.fileName, serverHandle.getUploadsDir());
-          if (!copied) shell.showItemInFolder(filePath);
-        }
-      }
-      return { ok: true, kind: clip.kind };
-    });
-    ipcMain.on('dock:start-clip-drag', async (event, clipId) => {
-      const serverHandle = getServerHandle();
-      if (!serverHandle || !clipId) return;
-      const clip = serverHandle.getClips().find((c) => c.id === clipId);
-      if (!clip || !clip.storedName) return;
-      const filePath = path.join(serverHandle.getUploadsDir(), path.basename(clip.storedName));
-      if (!fs.existsSync(filePath)) return;
-      isDraggingOut = true;
-      if (dragOutResetTimer) clearTimeout(dragOutResetTimer);
-      dragOutResetTimer = setTimeout(() => {
-        isDraggingOut = false;
-      }, 1500);
-
-      let icon = null;
-      if (clip.kind === 'image') {
-        const img = nativeImage.createFromPath(filePath);
-        if (!img.isEmpty()) icon = img.resize({ width: 64 });
-      }
-      if (!icon) icon = await resolveDragIcon(filePath);
-      try {
-        event.sender.startDrag({ file: filePath, icon });
-      } catch (err) {
-        console.warn('[dock] startDrag clip failed:', err?.message || err);
-        isDraggingOut = false;
-      }
-    });
-    ipcMain.handle('dock:log-water', () => {
+    on('dock:start-clip-drag', (event, id) => dragOut(event, async () => {
+      const server = getServerHandle();
+      const clip = id && await server.getClip(id);
+      const paths = clip?.storedName ? [path.join(server.getUploadsDir(), path.basename(clip.storedName))] : [];
+      return { paths, image: clip?.kind === 'image' };
+    }));
+    handle('dock:log-water', async () => {
       const serverHandle = getServerHandle();
       if (!serverHandle) return { ok: false };
-      const res = serverHandle.logWaterQuick(1);
+      const res = await serverHandle.logWaterQuick(1);
       pushState();
       return { ok: true, ...res };
     });
-    ipcMain.handle('dock:checkin-reminder', (_e, payload) => {
+    handle('dock:checkin-reminder', async (_e, payload) => {
       const serverHandle = getServerHandle();
       if (!serverHandle || !payload?.reminderId || !payload?.slotKey) return { ok: false };
-      const updated = serverHandle.checkinReminderSlot(payload.reminderId, payload.slotKey);
+      const updated = await serverHandle.checkinReminderSlot(payload.reminderId, payload.slotKey);
       pushState();
       return { ok: Boolean(updated) };
     });
-    ipcMain.handle('dock:open-launcher', (_e, tab) => {
+    handle('dock:open-launcher', (_e, tab) => {
       collapse(true);
       launcher?.open(tab === 'clipboard' ? 'clipboard' : tab === 'files' ? 'files' : 'launch');
       return true;
     });
-    ipcMain.handle('dock:open-main', (_e, moduleId) => {
+    handle('dock:open-main', (_e, moduleId) => {
       collapse(true);
       showMainWindow();
       const target = String(moduleId || 'reminders');
@@ -605,96 +629,60 @@ function createDockManager({
       }
       return true;
     });
-    ipcMain.handle('dock:toggle-keep-awake', () => {
+    handle('dock:toggle-keep-awake', () => {
       const keepAwake = Boolean(launcher?.toggleKeepAwake?.());
       pushState();
       return { keepAwake };
     });
-    ipcMain.handle('dock:drop-files', async (_e, payload) => {
-      const paths = Array.isArray(payload?.paths)
-        ? payload.paths.filter((p) => typeof p === 'string' && p && fs.existsSync(p))
-        : [];
+    handle('dock:drop-files', async (_e, payload) => {
+      const paths = absolutePaths(payload?.paths);
       const target = String(payload?.target || 'clipboard');
-      if (paths.length === 0) return { ok: false, count: 0 };
-
+      if (!paths.length) return { ok: false, count: 0 };
       if (target === 'shelf') {
-        addShelfPaths(paths);
-        mode = 'panel';
-        applyBounds();
-        pushMode();
-        pushState();
-        startLeaveWatcher();
-        return { ok: true, count: paths.length, routed: 'shelf' };
+        const { added } = await addShelfPaths(paths);
+        if (added && mode === 'drop') expand({ mode: 'panel' });
+        return { ok: added > 0, count: added, routed: 'shelf' };
       }
-
       if (target === 'compress' || target === 'media') {
-        openMainWithFiles?.(target, paths);
-        setTimeout(() => collapse(true), 220);
-        return { ok: true, count: paths.length, routed: target };
+        const count = await openMainWithFiles?.(target, paths) || 0;
+        if (count && started && mode === 'drop') {
+          clearTimeout(routeTimer);
+          routeTimer = setTimeout(() => collapse(true), 220);
+        }
+        return { ok: count > 0, count, routed: target };
       }
-
-      const serverHandle = getServerHandle();
-      if (!serverHandle) return { ok: false, count: 0 };
-      let count = 0;
-      for (const p of paths) {
-        const clip = await serverHandle.saveLocalFileClip(p, { source: 'pc-dock' });
-        if (clip) count += 1;
-      }
-      if (count > 0) pushState();
-      return { ok: count > 0, count, routed: 'clipboard' };
+      return { ...await sendFiles(paths, 'pc-dock'), routed: 'clipboard' };
     });
-    ipcMain.handle('dock:shelf-add', (_e, paths) => {
-      const added = addShelfPaths(paths);
-      pushState();
-      return { ok: true, added, total: shelfItems.length };
-    });
-    ipcMain.handle('dock:shelf-remove', (_e, id) => {
-      shelfItems = shelfItems.filter((it) => it.id !== id);
-      saveShelf();
-      pushState();
-      return { ok: true };
-    });
-    ipcMain.handle('dock:shelf-clear', () => {
-      shelfItems = [];
-      saveShelf();
-      pushState();
-      return { ok: true };
-    });
-    ipcMain.on('dock:shelf-drag-one', async (event, id) => {
-      const item = shelfItems.find((it) => it.id === id);
-      if (!item || !fs.existsSync(item.path)) return;
-      isDraggingOut = true;
-      if (dragOutResetTimer) clearTimeout(dragOutResetTimer);
-      dragOutResetTimer = setTimeout(() => { isDraggingOut = false; }, 1500);
-      const icon = await resolveDragIcon(item.path);
-      try {
-        event.sender.startDrag({ file: item.path, icon });
-      } catch {
-        isDraggingOut = false;
-      }
-    });
-    ipcMain.on('dock:shelf-drag-all', async (event) => {
-      const validPaths = shelfItems.map((it) => it.path).filter((p) => fs.existsSync(p));
-      if (validPaths.length === 0) return;
-      isDraggingOut = true;
-      if (dragOutResetTimer) clearTimeout(dragOutResetTimer);
-      dragOutResetTimer = setTimeout(() => { isDraggingOut = false; }, 1500);
-      const icon = await resolveDragIcon(validPaths[0]);
-      try {
-        event.sender.startDrag({ file: validPaths[0], files: validPaths, icon });
-      } catch {
-        isDraggingOut = false;
-      }
-    });
-    ipcMain.handle('dock:shelf-zip', async () => {
-      const validPaths = shelfItems.map((it) => it.path).filter((p) => fs.existsSync(p));
+    handle('dock:shelf-add', (_e, paths) => addShelfPaths(paths));
+    handle('dock:shelf-remove', (_e, id) => mutateShelf(items => items.filter(it => it.id !== id)));
+    handle('dock:shelf-clear', () => mutateShelf(() => []));
+    function dragShelf(event, id) {
+      return dragOut(event, async () => {
+        await shelfQueue;
+        return { paths: shelfItems.filter(it => id === undefined || it.id === id).map(it => it.path) };
+      });
+    }
+    on('dock:shelf-drag-one', (event, id) => id && dragShelf(event, id));
+    on('dock:shelf-drag-all', event => dragShelf(event));
+    handle('dock:shelf-zip', async () => {
+      await shelfQueue;
+      const validPaths = await existingPaths(shelfItems.map(it => it.path));
       if (validPaths.length === 0) return { ok: false, error: '暂存架是空的' };
       try {
         const d = new Date();
         const pad = (n) => String(n).padStart(2, '0');
         const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
-        const outPath = path.join(app.getPath('desktop'), `暂存打包_${stamp}.zip`);
-        const res = await createZipFromPaths(validPaths, outPath);
+        let outPath, res;
+        for (let i = 1; ; i++) {
+          const suffix = i > 1 ? '_' + i : '';
+          outPath = path.join(app.getPath('desktop'), `暂存打包_${stamp}${suffix}.zip`);
+          try {
+            res = await createZipFromPaths(validPaths, outPath);
+            break;
+          } catch (err) {
+            if (err.code !== 'EEXIST' || err.path !== outPath) throw err;
+          }
+        }
         showSimpleNotification?.('暂存文件已打包', `${path.basename(outPath)}（${res.fileCount} 个文件）`, () =>
           shell.showItemInFolder(outPath)
         );
@@ -703,20 +691,11 @@ function createDockManager({
         return { ok: false, error: err?.message || '打包失败' };
       }
     });
-    ipcMain.handle('dock:shelf-send-phone', async () => {
-      const serverHandle = getServerHandle();
-      if (!serverHandle) return { ok: false, count: 0 };
-      let count = 0;
-      for (const item of shelfItems) {
-        if (!item.isDir && fs.existsSync(item.path)) {
-          const clip = await serverHandle.saveLocalFileClip(item.path, { source: 'pc-shelf' });
-          if (clip) count += 1;
-        }
-      }
-      if (count > 0) pushState();
-      return { ok: count > 0, count };
+    handle('dock:shelf-send-phone', async () => {
+      await shelfQueue;
+      return sendFiles(shelfItems.filter(it => !it.isDir).map(it => it.path), 'pc-shelf');
     });
-    ipcMain.handle('dock:window-topmost', () => {
+    handle('dock:window-topmost', () => {
       captureForegroundWindow();
       const targetHwnd = lastExternalWindow?.hwnd;
       if (!targetHwnd) return { ok: false, error: '没有可控制的窗口' };
@@ -727,7 +706,7 @@ function createDockManager({
       }
       return res;
     });
-    ipcMain.handle('dock:window-opacity', () => {
+    handle('dock:window-opacity', () => {
       captureForegroundWindow();
       const targetHwnd = lastExternalWindow?.hwnd;
       if (!targetHwnd) return { ok: false, error: '没有可控制的窗口' };
@@ -740,7 +719,7 @@ function createDockManager({
       }
       return res;
     });
-    ipcMain.handle('dock:window-rescue', () => {
+    handle('dock:window-rescue', () => {
       const res = windowManager?.rescueAllOffscreenWindows?.() || { ok: false, count: 0 };
       showSimpleNotification?.(
         res.count > 0 ? `已拉回 ${res.count} 个窗口` : '没有跑出屏幕的窗口',
@@ -748,19 +727,19 @@ function createDockManager({
       );
       return res;
     });
-    ipcMain.handle('dock:window-click-through', () => {
+    handle('dock:window-click-through', async () => {
       captureForegroundWindow();
       const targetHwnd = lastExternalWindow?.hwnd;
       if (!targetHwnd) return { ok: false, error: '没有可控制的窗口' };
-      const res = windowManager?.toggleClickThrough?.(targetHwnd) || { ok: false };
-      if (res.ok && lastExternalWindow) {
+      const res = await windowManager?.toggleClickThrough?.(targetHwnd) || { ok: false };
+      if (res.ok && lastExternalWindow?.hwnd === targetHwnd) {
         lastExternalWindow = { ...lastExternalWindow, isClickThrough: Boolean(res.clickThrough) };
       }
       pushState();
       onStatusChanged?.();
       return res;
     });
-    ipcMain.handle('dock:window-restore-click-through', (_e, hwnd) => {
+    handle('dock:window-restore-click-through', (_e, hwnd) => {
       const res = hwnd
         ? windowManager?.disableClickThrough?.(String(hwnd))
         : windowManager?.restoreAllClickThrough?.();
@@ -768,7 +747,7 @@ function createDockManager({
       onStatusChanged?.();
       return res || { ok: false };
     });
-    ipcMain.handle('dock:desktop-peek', () => {
+    handle('dock:desktop-peek', () => {
       const res = windowManager?.toggleDesktopPeek?.() || { ok: false };
       if (res.action === 'empty') {
         showSimpleNotification?.('没有可收起的窗口', '桌面已经是空的了');
@@ -777,41 +756,41 @@ function createDockManager({
       onStatusChanged?.();
       return res;
     });
-    ipcMain.handle('dock:dimmer-toggle', () => {
+    handle('dock:dimmer-toggle', () => {
       const state = dimmerManager?.toggle?.() || { enabled: false, level: 35 };
       pushState();
       onStatusChanged?.();
       return state;
     });
-    ipcMain.handle('dock:dimmer-level', (_e, level) => {
+    handle('dock:dimmer-level', (_e, level) => {
       const state = dimmerManager?.setLevel?.(level) || { enabled: false, level: 35 };
       pushState();
       return state;
     });
-    ipcMain.handle('dock:paste-to-file', async () => {
+    handle('dock:paste-to-file', async () => {
       if (!pasteToFileManager) return { ok: false };
       collapse(true);
       return pasteToFileManager.pasteNow({ target: 'desktop' });
     });
-    ipcMain.handle('dock:pin-image', (_e, clipId) => {
+    handle('dock:pin-image', (_e, clipId) => {
       if (!pinImageManager) return { ok: false };
       return pinImageManager.pinFromClipboardOrClip(clipId || '');
     });
-    ipcMain.handle('dock:drop-text', (_e, text) => {
+    handle('dock:drop-text', async (_e, text) => {
       const serverHandle = getServerHandle();
       if (!serverHandle) return { ok: false };
-      const res = serverHandle.saveTextClip(String(text || ''), { source: 'pc-dock' });
+      const res = await serverHandle.saveTextClip(String(text || ''), { source: 'pc-dock' });
       if (res?.clip) pushState();
       return { ok: Boolean(res?.clip) };
     });
-    ipcMain.on('dock:drag-start', () => {
+    on('dock:drag-start', () => {
       isDraggingPos = true;
       const cursor = screen.getCursorScreenPoint();
       dragDisplay = screen.getDisplayNearestPoint(cursor);
       dragStartCursorY = cursor.y;
       dragStartRatio = config.yRatio;
     });
-    ipcMain.on('dock:drag-move', () => {
+    on('dock:drag-move', () => {
       if (!isDraggingPos) return;
       const cursor = screen.getCursorScreenPoint();
       const display = dragDisplay || screen.getDisplayNearestPoint(cursor);
@@ -823,18 +802,17 @@ function createDockManager({
       );
       const midX = workArea.x + workArea.width / 2;
       const nextEdge = cursor.x < midX ? 'left' : 'right';
+      const movedEdge = config.edge !== nextEdge;
+      if (!movedEdge && config.yRatio === nextRatio) return;
       config = { ...config, edge: nextEdge, yRatio: nextRatio };
       applyBounds();
-      pushMode();
+      if (movedEdge) pushMode();
     });
-    ipcMain.on('dock:drag-end', () => {
+    on('dock:drag-end', () => {
       if (!isDraggingPos) return;
       isDraggingPos = false;
       dragDisplay = null;
-      const serverHandle = getServerHandle();
-      if (serverHandle?.updateSettings) {
-        serverHandle.updateSettings({ dock: { ...config } });
-      }
+      updateConfig({ edge: config.edge, yRatio: config.yRatio });
       onStatusChanged?.();
     });
   }
@@ -842,6 +820,7 @@ function createDockManager({
   return {
     start,
     stop,
+    drain,
     destroy,
     refresh,
     applySettings,

@@ -1,4 +1,4 @@
-import { clearSnooze, validDate, snoozes } from './protocol.mjs';
+import { saveSnoozes, validDate, snoozes } from './protocol.mjs';
 
 export function getLocalDateKey(date = new Date()) {
   const y = date.getFullYear();
@@ -58,10 +58,6 @@ export function getBillDueSummary(rem, now = new Date()) {
   };
 }
 
-function scheduledBeforeCreation(rem, now, minutes) {
-  return rem.createdAt >= new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, minutes + 1).getTime();
-}
-
 // Catch up unhandled slots from the current local calendar day, once per slot.
 export function collectDue(db, now = new Date()) {
   const nowMs = now.getTime();
@@ -69,14 +65,41 @@ export function collectDue(db, now = new Date()) {
   const nowMinutes = now.getHours() * 60 + now.getMinutes();
   const dueEvents = [];
 
+  let nextAt = Infinity;
+  const midnight = +new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+  function atMinute(minutes) {
+    const wall = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, minutes);
+    // Date picks the first occurrence in a repeated hour. During the second
+    // one this can put a future wall minute in the past, spinning the timer.
+    const offset = now.getTimezoneOffset() - wall.getTimezoneOffset();
+    if (offset > 0) {
+      const second = +wall + offset * 60_000;
+      if (new Date(second).getTimezoneOffset() === now.getTimezoneOffset()) return second;
+    }
+    return +wall;
+  }
+  function due(rem, minutes) {
+    if (minutes > nowMinutes) {
+      nextAt = Math.min(nextAt, atMinute(minutes));
+      return false;
+    }
+    return !(rem.createdAt >= atMinute(minutes) + 60_000);
+  }
   let changed = false;
   for (const rem of db.reminders) {
     if (!rem.enabled) continue;
+    // Re-evaluate calendar keys at the next local midnight (including DST days).
+    nextAt = Math.min(nextAt, midnight);
 
-    for (const [slotKey, until] of Object.entries(snoozes(rem))) {
-      if (nowMs < until) continue;
-      clearSnooze(rem, slotKey);
-      changed = true;
+    const slots = snoozes(rem);
+    let expired = false;
+    for (const [slotKey, until] of Object.entries(slots)) {
+      if (nowMs < until) {
+        nextAt = Math.min(nextAt, until);
+        continue;
+      }
+      delete slots[slotKey];
+      expired = changed = true;
       if (slotKey && !rem.checkins?.[slotKey]) {
         if (rem.type === 'water') rem.lastFiredAt = nowMs;
         else {
@@ -90,18 +113,15 @@ export function collectDue(db, now = new Date()) {
         });
       }
     }
+    if (expired) saveSnoozes(rem, slots);
 
     if (rem.type === 'med') {
       const times = Array.isArray(rem.times) ? rem.times : [];
       rem.checkins = rem.checkins || {};
       rem.firedKeys = rem.firedKeys || {};
       for (const t of times) {
-        const targetMin = hmToMinutes(t);
-        const delta = nowMinutes - targetMin;
-        if (delta < 0 || scheduledBeforeCreation(rem, now, targetMin)) continue;
-
         const slotKey = `${dateKey}|${t}`;
-        if (snoozes(rem)[slotKey] || rem.checkins[slotKey] || rem.firedKeys[slotKey]) continue;
+        if (slots[slotKey] || rem.checkins[slotKey] || rem.firedKeys[slotKey] || !due(rem, hmToMinutes(t))) continue;
 
         rem.firedKeys[slotKey] = nowMs;
         dueEvents.push({
@@ -117,7 +137,12 @@ export function collectDue(db, now = new Date()) {
       if (rem.snoozedUntil) continue;
       const startMin = hmToMinutes(rem.startTime || '09:00');
       const endMin = hmToMinutes(rem.endTime || '22:00');
-      if (nowMinutes < startMin || nowMinutes > endMin) continue;
+      const open = startMin <= endMin ? nowMinutes >= startMin && nowMinutes <= endMin
+        : nowMinutes >= startMin || nowMinutes <= endMin;
+      if (!open) {
+        if (nowMinutes < startMin) nextAt = Math.min(nextAt, atMinute(startMin));
+        continue;
+      }
 
       const intervalMs = Math.max(Number(rem.intervalMinutes) || 90, 15) * 60_000;
       const lastFired = Number(rem.lastFiredAt) || 0;
@@ -125,9 +150,7 @@ export function collectDue(db, now = new Date()) {
         // Initialize baseline quietly on first start so it doesn't spam instantly
         rem.lastFiredAt = nowMs;
         changed = true;
-        continue;
-      }
-      if (nowMs - lastFired >= intervalMs) {
+      } else if (nowMs - lastFired >= intervalMs) {
         rem.lastFiredAt = nowMs;
         const cups = db.waterLogs?.[dateKey] || 0;
         const goal = Number(rem.dailyGoal) || 8;
@@ -140,6 +163,8 @@ export function collectDue(db, now = new Date()) {
           firedAt: nowMs,
         });
       }
+      const nextWater = Number(rem.lastFiredAt) + intervalMs;
+      if (endMin < nowMinutes || nextWater < atMinute(endMin + 1)) nextAt = Math.min(nextAt, nextWater);
     } else if (rem.type === 'bill') {
       const dueInfo = getBillDueSummary(rem, now);
       if (!dueInfo) continue;
@@ -149,14 +174,9 @@ export function collectDue(db, now = new Date()) {
 
       rem.checkins = rem.checkins || {};
       rem.firedKeys = rem.firedKeys || {};
-      if (snoozes(rem)[dueInfo.cycleKey] || rem.checkins[dueInfo.cycleKey]) continue;
-
-      const targetMin = hmToMinutes(rem.time || '10:00');
-      const delta = nowMinutes - targetMin;
-      if (delta < 0 || scheduledBeforeCreation(rem, now, targetMin)) continue;
-
       const fireKey = `${dateKey}|${dueInfo.cycleKey}`;
-      if (rem.firedKeys[fireKey]) continue;
+      if (slots[dueInfo.cycleKey] || rem.checkins[dueInfo.cycleKey] || rem.firedKeys[fireKey] ||
+          !due(rem, hmToMinutes(rem.time || '10:00'))) continue;
 
       rem.firedKeys[fireKey] = nowMs;
       const dayLabel = daysLeft === 0 ? '今天到期' : `还有 ${daysLeft} 天到期`;
@@ -171,5 +191,5 @@ export function collectDue(db, now = new Date()) {
     }
   }
 
-  return { dueEvents, changed: changed || dueEvents.length > 0 };
+  return { dueEvents, nextAt, changed: changed || dueEvents.length > 0 };
 }

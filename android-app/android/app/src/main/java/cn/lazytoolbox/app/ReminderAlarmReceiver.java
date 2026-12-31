@@ -19,16 +19,16 @@ public class ReminderAlarmReceiver extends BroadcastReceiver {
         String title = intent.getStringExtra("title");
         String note = intent.getStringExtra("note");
         String slotKey = intent.getStringExtra("slotKey");
-        int notifId = intent.getIntExtra("notifId", ReminderAlarmScheduler.stableCode(String.valueOf(reminderId)));
+        int notifId = intent.getIntExtra("notifId", -1);
+        if (notifId < 0) return;
         boolean isTest = intent.getBooleanExtra("isTest", false);
 
-        if (isTest || ReminderAlarmScheduler.delivered(context, notifId, reminderId, slotKey, intent.getLongExtra("triggerAt", 0))) {
-            try { showReminderNotification(context, notifId, reminderId, type, title, note, slotKey, isTest); }
-            catch (SecurityException ignored) { /* notification permission revoked */ }
-        }
-
-        if (!isTest) {
-            ReminderAlarmScheduler.rescheduleAll(context);
+        synchronized (ReminderAlarmScheduler.class) {
+            if (isTest || ReminderAlarmScheduler.delivered(context, notifId, reminderId, slotKey, intent.getLongExtra("triggerAt", 0))) {
+                try { showReminderNotification(context, notifId, reminderId, type, title, note, slotKey, isTest, System.currentTimeMillis()); }
+                catch (SecurityException ignored) { /* notification permission revoked */ }
+            }
+            if (!isTest) ReminderAlarmScheduler.rescheduleAll(context);
         }
     }
 
@@ -55,7 +55,8 @@ public class ReminderAlarmReceiver extends BroadcastReceiver {
         String title,
         String note,
         String slotKey,
-        boolean isTest
+        boolean isTest,
+        long firedAt
     ) {
         ensureChannel(ctx);
         String safeType = type == null ? "med" : type;
@@ -102,6 +103,7 @@ public class ReminderAlarmReceiver extends BroadcastReceiver {
         metadata.putString("lazySlot", slotKey);
         metadata.putString("lazyType", safeType);
         metadata.putBoolean("lazyTest", isTest);
+        metadata.putLong("lazyFiredAt", firedAt);
         NotificationCompat.Builder builder = new NotificationCompat.Builder(ctx, CHANNEL_ID)
             .addExtras(metadata)
             .setSmallIcon(R.mipmap.ic_launcher)

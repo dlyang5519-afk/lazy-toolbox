@@ -18,7 +18,7 @@ try {
   globalThis.clearInterval = () => {};
   fs.writeFileSync = (...args) => { writes++; return original.write(...args); };
   const stop = startScheduler({ broadcast() {} });
-  for (let i = 0; i < 4; i++) timer();
+  for (let i = 0; i < 4; i++) stop.wake();
   stop();
   console.log('idle writes / 4 ticks:', writes);
   writes = 0;
