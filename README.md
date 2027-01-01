@@ -61,8 +61,8 @@ Windows 11 + 安卓跨端本地效率工具箱。**纯本地、零广告、无�
 ## 下载与使用
 
 前往本仓库的 [Releases](../../releases) 页面下载最新版本：
-- **Windows**：下载 `LazyToolbox-Windows-1.2.0-portable.zip`，解压后双击 `懒人工具箱.exe`（便携绿色版，所有数据保存在同目录 `data/` 下）。
-- **Android**：在电脑端点击左下角「手机扫码连接」直接扫码安装，或直接下载 `LazyToolbox-Android-1.2.0.apk`。
+- **Windows**：下载 `LazyToolbox-Windows-1.2.1-portable.zip`，解压后双击 `懒人工具箱.exe`（便携绿色版，所有数据保存在同目录 `data/` 下）。
+- **Android**：在电脑端点击左下角「手机扫码连接」直接扫码安装，或直接下载 `LazyToolbox-Android-1.2.1.apk`。
 
 首次在安卓端连接电脑时，确保手机和电脑连同一个家里 Wi-Fi，输入电脑局域网地址（例如 `http://192.168.1.100:3838`）或点击「自动搜索局域网电脑」即可完成配对。
 
